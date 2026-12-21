@@ -106,24 +106,43 @@ final class DeviceScanner {
     }
 
     private func probe(ip: String, completion: @escaping (DiscoveredSensorDevice?) -> Void) {
-        guard let url = URL(string: "http://\(ip)/api/v1/command") else {
+        let candidates: [SensorEndpoint] = [.commandPost, .commandPostMsgPack, .commandPostXMsgPack]
+        probeChain(ip: ip, endpoints: candidates, index: 0, completion: completion)
+    }
+
+    private func probeChain(
+        ip: String,
+        endpoints: [SensorEndpoint],
+        index: Int,
+        completion: @escaping (DiscoveredSensorDevice?) -> Void
+    ) {
+        guard index < endpoints.count,
+              let req = endpoints[index].buildRequest(host: ip) else {
             completion(nil)
             return
         }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.httpBody = Data("{\"action\":\"status.get\",\"params\":{}}".utf8)
 
-        let task = session.dataTask(with: req) { data, response, error in
-            guard error == nil,
-                  let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
+        let endpoint = endpoints[index]
+        let task = session.dataTask(with: req) { [weak self] data, response, error in
+            guard error == nil, let http = response as? HTTPURLResponse else {
+                completion(nil)
+                return
+            }
+
+            if http.statusCode == 415 || http.statusCode == 404 || http.statusCode == 405 {
+                if let self = self, index + 1 < endpoints.count {
+                    self.probeChain(ip: ip, endpoints: endpoints, index: index + 1, completion: completion)
+                } else {
+                    completion(nil)
+                }
+                return
+            }
+
+            guard (200...299).contains(http.statusCode),
                   let data = data,
                   case .matched(let snap) = SensorParser.parse(
                     data: data,
-                    endpoint: SensorEndpoint.commandPost.rawValue,
+                    endpoint: endpoint.rawValue,
                     host: ip
                   ) else {
                 completion(nil)

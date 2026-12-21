@@ -6,6 +6,255 @@ enum ParseOutcome: Equatable {
     case invalidJSON
 }
 
+/// 轻量、零依赖的 MessagePack 编解码器（兼容社区固件 v1.0.0+ 二进制接口）
+enum MessagePackCodec {
+    /// 固定编码 {"action":"status.get","params":{}}
+    static let statusGetRequestBody: Data = {
+        var bytes: [UInt8] = []
+        bytes.append(0x82) // fixmap(2)
+        appendString("action", to: &bytes)
+        appendString("status.get", to: &bytes)
+        appendString("params", to: &bytes)
+        bytes.append(0x80) // fixmap(0)
+        return Data(bytes)
+    }()
+
+    private static func appendString(_ str: String, to bytes: inout [UInt8]) {
+        let utf8 = Array(str.utf8)
+        let count = utf8.count
+        if count <= 31 {
+            bytes.append(0xa0 | UInt8(count))
+        } else if count <= 0xff {
+            bytes.append(0xd9)
+            bytes.append(UInt8(count))
+        } else if count <= 0xffff {
+            bytes.append(0xda)
+            bytes.append(UInt8((count >> 8) & 0xff))
+            bytes.append(UInt8(count & 0xff))
+        } else {
+            bytes.append(0xdb)
+            bytes.append(UInt8((count >> 24) & 0xff))
+            bytes.append(UInt8((count >> 16) & 0xff))
+            bytes.append(UInt8((count >> 8) & 0xff))
+            bytes.append(UInt8(count & 0xff))
+        }
+        bytes.append(contentsOf: utf8)
+    }
+
+    static func decode(_ data: Data) -> Any? {
+        var offset = 0
+        let bytes = [UInt8](data)
+        guard let value = readValue(bytes, offset: &offset, depth: 0) else {
+            return nil
+        }
+        return value
+    }
+
+    private static func readValue(_ bytes: [UInt8], offset: inout Int, depth: Int) -> Any? {
+        guard depth < 32, offset < bytes.count else { return nil }
+        let b = bytes[offset]
+        offset += 1
+
+        // positive fixint 0x00 - 0x7f
+        if b <= 0x7f {
+            return Int(b)
+        }
+        // fixmap 0x80 - 0x8f
+        if b >= 0x80 && b <= 0x8f {
+            return readMap(bytes, offset: &offset, count: Int(b & 0x0f), depth: depth + 1)
+        }
+        // fixarray 0x90 - 0x9f
+        if b >= 0x90 && b <= 0x9f {
+            return readArray(bytes, offset: &offset, count: Int(b & 0x0f), depth: depth + 1)
+        }
+        // fixstr 0xa0 - 0xbf
+        if b >= 0xa0 && b <= 0xbf {
+            return readString(bytes, offset: &offset, count: Int(b & 0x1f))
+        }
+        // negative fixint 0xe0 - 0xff
+        if b >= 0xe0 {
+            return Int(Int8(bitPattern: b))
+        }
+
+        switch b {
+        case 0xc0:
+            return NSNull()
+        case 0xc2:
+            return false
+        case 0xc3:
+            return true
+        case 0xc4:
+            guard let len = readUInt8(bytes, offset: &offset) else { return nil }
+            return readBinaryAsBase64(bytes, offset: &offset, count: Int(len))
+        case 0xc5:
+            guard let len = readUInt16(bytes, offset: &offset) else { return nil }
+            return readBinaryAsBase64(bytes, offset: &offset, count: Int(len))
+        case 0xc6:
+            guard let len = readUInt32(bytes, offset: &offset) else { return nil }
+            return readBinaryAsBase64(bytes, offset: &offset, count: Int(len))
+        case 0xc7:
+            guard let len = readUInt8(bytes, offset: &offset) else { return nil }
+            return skipBytes(bytes, offset: &offset, count: 1 + Int(len))
+        case 0xc8:
+            guard let len = readUInt16(bytes, offset: &offset) else { return nil }
+            return skipBytes(bytes, offset: &offset, count: 1 + Int(len))
+        case 0xc9:
+            guard let len = readUInt32(bytes, offset: &offset) else { return nil }
+            return skipBytes(bytes, offset: &offset, count: 1 + Int(len))
+        case 0xca:
+            guard let raw = readUInt32(bytes, offset: &offset) else { return nil }
+            let val = Double(Float(bitPattern: raw))
+            return val.isFinite ? val : NSNull()
+        case 0xcb:
+            guard let raw = readUInt64(bytes, offset: &offset) else { return nil }
+            let val = Double(bitPattern: raw)
+            return val.isFinite ? val : NSNull()
+        case 0xcc:
+            guard let v = readUInt8(bytes, offset: &offset) else { return nil }
+            return Int(v)
+        case 0xcd:
+            guard let v = readUInt16(bytes, offset: &offset) else { return nil }
+            return Int(v)
+        case 0xce:
+            guard let v = readUInt32(bytes, offset: &offset) else { return nil }
+            return Int(v)
+        case 0xcf:
+            guard let v = readUInt64(bytes, offset: &offset) else { return nil }
+            return NSNumber(value: v)
+        case 0xd0:
+            guard let v = readUInt8(bytes, offset: &offset) else { return nil }
+            return Int(Int8(bitPattern: v))
+        case 0xd1:
+            guard let v = readUInt16(bytes, offset: &offset) else { return nil }
+            return Int(Int16(bitPattern: v))
+        case 0xd2:
+            guard let v = readUInt32(bytes, offset: &offset) else { return nil }
+            return Int(Int32(bitPattern: v))
+        case 0xd3:
+            guard let v = readUInt64(bytes, offset: &offset) else { return nil }
+            return NSNumber(value: Int64(bitPattern: v))
+        case 0xd4:
+            return skipBytes(bytes, offset: &offset, count: 2)
+        case 0xd5:
+            return skipBytes(bytes, offset: &offset, count: 3)
+        case 0xd6:
+            return skipBytes(bytes, offset: &offset, count: 5)
+        case 0xd7:
+            return skipBytes(bytes, offset: &offset, count: 9)
+        case 0xd8:
+            return skipBytes(bytes, offset: &offset, count: 17)
+        case 0xd9:
+            guard let len = readUInt8(bytes, offset: &offset) else { return nil }
+            return readString(bytes, offset: &offset, count: Int(len))
+        case 0xda:
+            guard let len = readUInt16(bytes, offset: &offset) else { return nil }
+            return readString(bytes, offset: &offset, count: Int(len))
+        case 0xdb:
+            guard let len = readUInt32(bytes, offset: &offset) else { return nil }
+            return readString(bytes, offset: &offset, count: Int(len))
+        case 0xdc:
+            guard let count = readUInt16(bytes, offset: &offset) else { return nil }
+            return readArray(bytes, offset: &offset, count: Int(count), depth: depth + 1)
+        case 0xdd:
+            guard let count = readUInt32(bytes, offset: &offset) else { return nil }
+            return readArray(bytes, offset: &offset, count: Int(count), depth: depth + 1)
+        case 0xde:
+            guard let count = readUInt16(bytes, offset: &offset) else { return nil }
+            return readMap(bytes, offset: &offset, count: Int(count), depth: depth + 1)
+        case 0xdf:
+            guard let count = readUInt32(bytes, offset: &offset) else { return nil }
+            return readMap(bytes, offset: &offset, count: Int(count), depth: depth + 1)
+        default:
+            return nil
+        }
+    }
+
+    private static func readUInt8(_ bytes: [UInt8], offset: inout Int) -> UInt8? {
+        guard offset + 1 <= bytes.count else { return nil }
+        let v = bytes[offset]
+        offset += 1
+        return v
+    }
+
+    private static func readUInt16(_ bytes: [UInt8], offset: inout Int) -> UInt16? {
+        guard offset + 2 <= bytes.count else { return nil }
+        let v = (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
+        offset += 2
+        return v
+    }
+
+    private static func readUInt32(_ bytes: [UInt8], offset: inout Int) -> UInt32? {
+        guard offset + 4 <= bytes.count else { return nil }
+        let v = (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+        offset += 4
+        return v
+    }
+
+    private static func readUInt64(_ bytes: [UInt8], offset: inout Int) -> UInt64? {
+        guard offset + 8 <= bytes.count else { return nil }
+        var v: UInt64 = 0
+        for i in 0..<8 {
+            v = (v << 8) | UInt64(bytes[offset + i])
+        }
+        offset += 8
+        return v
+    }
+
+    private static func readString(_ bytes: [UInt8], offset: inout Int, count: Int) -> String? {
+        guard count >= 0, offset + count <= bytes.count else { return nil }
+        let slice = bytes[offset..<(offset + count)]
+        offset += count
+        return String(decoding: slice, as: UTF8.self)
+    }
+
+    private static func readBinaryAsBase64(_ bytes: [UInt8], offset: inout Int, count: Int) -> String? {
+        guard count >= 0, offset + count <= bytes.count else { return nil }
+        let data = Data(bytes[offset..<(offset + count)])
+        offset += count
+        return data.base64EncodedString()
+    }
+
+    private static func skipBytes(_ bytes: [UInt8], offset: inout Int, count: Int) -> NSNull? {
+        guard count >= 0, offset + count <= bytes.count else { return nil }
+        offset += count
+        return NSNull()
+    }
+
+    private static func readArray(_ bytes: [UInt8], offset: inout Int, count: Int, depth: Int) -> [Any]? {
+        guard count >= 0, count <= 10_000 else { return nil }
+        var result: [Any] = []
+        result.reserveCapacity(min(count, 64))
+        for _ in 0..<count {
+            guard let item = readValue(bytes, offset: &offset, depth: depth) else { return nil }
+            result.append(item)
+        }
+        return result
+    }
+
+    private static func readMap(_ bytes: [UInt8], offset: inout Int, count: Int, depth: Int) -> [String: Any]? {
+        guard count >= 0, count <= 10_000 else { return nil }
+        var dict: [String: Any] = [:]
+        dict.reserveCapacity(min(count, 64))
+        for _ in 0..<count {
+            guard let rawKey = readValue(bytes, offset: &offset, depth: depth),
+                  let val = readValue(bytes, offset: &offset, depth: depth) else {
+                return nil
+            }
+            let key: String
+            if let s = rawKey as? String {
+                key = s
+            } else {
+                key = String(describing: rawKey)
+            }
+            dict[key] = val
+        }
+        return dict
+    }
+}
+
 enum SensorParser {
     private static let keyAliases: [(MetricKey, [String])] = [
         (.co2, ["co2", "CO2"]),
@@ -23,9 +272,25 @@ enum SensorParser {
         host: String,
         receivedAt: Date = Date()
     ) -> ParseOutcome {
-        guard let rawText = String(data: data, encoding: .utf8),
-              let jsonObject = try? JSONSerialization.jsonObject(with: data, options: []),
-              let root = jsonObject as? [String: Any] else {
+        let root: [String: Any]
+        let rawText: String
+
+        if let jsonObj = try? JSONSerialization.jsonObject(with: data, options: []),
+           let jsonDict = jsonObj as? [String: Any],
+           let utf8Text = String(data: data, encoding: .utf8) {
+            root = jsonDict
+            rawText = utf8Text
+        } else if let mpObj = MessagePackCodec.decode(data),
+                  let mpDict = mpObj as? [String: Any] {
+            root = mpDict
+            if JSONSerialization.isValidJSONObject(mpDict),
+               let prettyData = try? JSONSerialization.data(withJSONObject: mpDict, options: [.prettyPrinted, .sortedKeys]),
+               let prettyStr = String(data: prettyData, encoding: .utf8) {
+                rawText = prettyStr
+            } else {
+                rawText = String(describing: mpDict)
+            }
+        } else {
             return .invalidJSON
         }
 
@@ -49,8 +314,6 @@ enum SensorParser {
             }
         }
 
-        // 至少匹配到一个有效传感器字段，或识别出 sensors 字典且包含已知传感器键但均无效时区分处理：
-        // 若整个 JSON 中完全没有匹配到任何已知传感器键或全部不可解析，返回 unmatched ("Air: ?")
         let hasAnyKnownSensorKey = !parsedReadings.isEmpty
         let hasUsableReading = parsedReadings.values.contains { $0.isUsable }
         let isExplicitSensorsPayload = (payload["sensors"] as? [String: Any]) != nil
@@ -85,7 +348,6 @@ enum SensorParser {
     }
 
     private static func parseSensorField(key: MetricKey, raw: Any) -> SensorReading? {
-        // 标准结构：{"unit":"ppm","valid":true,"received":true,"value":1173,"age_ms":3496}
         if let dict = raw as? [String: Any] {
             let valid = parseBool(dict["valid"]) ?? true
             let received = parseBool(dict["received"]) ?? true
@@ -103,7 +365,6 @@ enum SensorParser {
             )
         }
 
-        // 兼容简写：直接为数字、数字字符串或 null
         if raw is NSNull {
             return SensorReading(
                 key: key,
@@ -131,8 +392,8 @@ enum SensorParser {
 
     private static func parseDouble(_ raw: Any?) -> Double? {
         guard let raw = raw, !(raw is NSNull) else { return nil }
+        if raw is Bool { return nil }
         if let number = raw as? NSNumber {
-            // 防止 JSON 布尔值被桥接为 NSNumber (0/1)
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
                 return nil
             }
@@ -154,18 +415,20 @@ enum SensorParser {
 
     private static func parseBool(_ raw: Any?) -> Bool? {
         guard let raw = raw, !(raw is NSNull) else { return nil }
-        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-            return number.boolValue
-        }
         if let boolVal = raw as? Bool {
             return boolVal
+        }
+        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue
         }
         return nil
     }
 }
 
-enum SensorEndpoint: String {
+enum SensorEndpoint: String, CaseIterable {
     case commandPost = "POST /api/v1/command"
+    case commandPostMsgPack = "POST /api/v1/command (msgpack)"
+    case commandPostXMsgPack = "POST /api/v1/command (x-msgpack)"
     case statusGet = "GET /api/v1/status"
 
     func buildRequest(host: String) -> URLRequest? {
@@ -178,11 +441,27 @@ enum SensorEndpoint: String {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.httpBody = Data("{\"action\":\"status.get\",\"params\":{}}".utf8)
             return req
+        case .commandPostMsgPack:
+            guard let url = URL(string: "http://\(host)/api/v1/command") else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/msgpack", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/msgpack, application/x-msgpack, application/json", forHTTPHeaderField: "Accept")
+            req.httpBody = MessagePackCodec.statusGetRequestBody
+            return req
+        case .commandPostXMsgPack:
+            guard let url = URL(string: "http://\(host)/api/v1/command") else { return nil }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/x-msgpack", forHTTPHeaderField: "Content-Type")
+            req.setValue("application/x-msgpack, application/msgpack, application/json", forHTTPHeaderField: "Accept")
+            req.httpBody = MessagePackCodec.statusGetRequestBody
+            return req
         case .statusGet:
             guard let url = URL(string: "http://\(host)/api/v1/status") else { return nil }
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("application/json, application/msgpack", forHTTPHeaderField: "Accept")
             return req
         }
     }
@@ -204,33 +483,29 @@ final class SensorAPIClient {
 
     init() {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 4
-        config.timeoutIntervalForResource = 5
+        config.timeoutIntervalForRequest = 3.0
+        config.timeoutIntervalForResource = 5.0
         config.waitsForConnectivity = false
-        // 强制绕过本机 HTTP/SOCKS 代理
         config.connectionProxyDictionary = [:]
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
         self.session = URLSession(configuration: config)
     }
 
-    var isFetching: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isFetchingFlag
-    }
-
     func cancelInFlight() {
         lock.lock()
-        let task = currentTask
+        currentTask?.cancel()
         currentTask = nil
         isFetchingFlag = false
         lock.unlock()
-        task?.cancel()
     }
 
     func fetchStatus(host: String, completion: @escaping (FetchOutcome) -> Void) {
-        let cleanedHost = AppSettings.cleanHost(host)
+        let cleanedHost = AppSettings.cleanOptionalHost(host)
+        guard !cleanedHost.isEmpty else {
+            completion(.failure(reason: "未配置设备 IP"))
+            return
+        }
 
         lock.lock()
         if isFetchingFlag {
@@ -238,18 +513,31 @@ final class SensorAPIClient {
             return
         }
         isFetchingFlag = true
-        let primary = preferredEndpointByHost[cleanedHost] ?? .commandPost
-        let fallback: SensorEndpoint = (primary == .commandPost) ? .statusGet : .commandPost
+        let all = SensorEndpoint.allCases
+        let ordered: [SensorEndpoint]
+        if let preferred = preferredEndpointByHost[cleanedHost] {
+            ordered = [preferred] + all.filter { $0 != preferred }
+        } else {
+            ordered = all
+        }
         lock.unlock()
 
-        execute(endpoint: primary, host: cleanedHost) { [weak self] outcome, shouldFallback in
+        executeChain(endpoints: ordered, index: 0, host: cleanedHost, completion: completion)
+    }
+
+    private func executeChain(
+        endpoints: [SensorEndpoint],
+        index: Int,
+        host: String,
+        completion: @escaping (FetchOutcome) -> Void
+    ) {
+        let endpoint = endpoints[index]
+        execute(endpoint: endpoint, host: host) { [weak self] outcome, shouldFallback in
             guard let self = self else { return }
-            if shouldFallback {
-                self.execute(endpoint: fallback, host: cleanedHost) { fallbackOutcome, _ in
-                    self.finishFetch(host: cleanedHost, endpoint: fallback, outcome: fallbackOutcome, completion: completion)
-                }
+            if shouldFallback && index + 1 < endpoints.count {
+                self.executeChain(endpoints: endpoints, index: index + 1, host: host, completion: completion)
             } else {
-                self.finishFetch(host: cleanedHost, endpoint: primary, outcome: outcome, completion: completion)
+                self.finishFetch(host: host, endpoint: endpoint, outcome: outcome, completion: completion)
             }
         }
     }
@@ -311,8 +599,8 @@ final class SensorAPIClient {
                 return
             }
 
-            if status == 404 || status == 405 {
-                completion(.failure(reason: "接口不存在（HTTP \(status)）"), true)
+            if status == 404 || status == 405 || status == 415 {
+                completion(.failure(reason: "接口不匹配（HTTP \(status)）"), true)
                 return
             }
 
@@ -327,7 +615,7 @@ final class SensorAPIClient {
             case .unmatched(let rawJSON):
                 completion(.unmatched(endpoint: endpoint.rawValue, rawJSON: rawJSON), false)
             case .invalidJSON:
-                completion(.failure(reason: "响应不是有效 JSON"), true)
+                completion(.failure(reason: "响应无法解析（非有效 JSON/MessagePack）"), true)
             }
         }
 

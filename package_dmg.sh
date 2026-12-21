@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="AirMenuBar"
-VERSION="1.0.2"
+VERSION="1.0.3"
 APP_SOURCE="${APP_SOURCE:-${HOME}/Applications/${APP_NAME}.app}"
 DMG_NAME="${APP_NAME}-${VERSION}-arm64.dmg"
 DMG_OUTPUT="${SCRIPT_DIR}/${DMG_NAME}"

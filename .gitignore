@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Build & Release Artifacts (publish via GitHub Releases instead)
+*.app/
+*.dmg
+*.zip
+.build/
+build/
+DerivedData/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

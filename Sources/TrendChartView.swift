@@ -1,0 +1,330 @@
+import AppKit
+
+final class TrendChartView: NSView {
+    private var metric: MetricKey = .co2
+    private var primaryPoints: [(Date, Double)] = []
+    private var secondaryPoints: [(Date, Double)] = []
+    private var primaryLegend: String?
+    private var secondaryLegend: String?
+    private var highlightedSlot: SensorSlot = .primary
+
+    override var isFlipped: Bool { false }
+    override var isOpaque: Bool { false }
+
+    func update(
+        metric: MetricKey,
+        primaryPoints: [(Date, Double)],
+        secondaryPoints: [(Date, Double)] = [],
+        primaryLegend: String? = nil,
+        secondaryLegend: String? = nil,
+        highlightedSlot: SensorSlot = .primary
+    ) {
+        self.metric = metric
+        self.primaryPoints = primaryPoints
+        self.secondaryPoints = secondaryPoints
+        self.primaryLegend = primaryLegend
+        self.secondaryLegend = secondaryLegend
+        self.highlightedSlot = highlightedSlot
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        let bounds = self.bounds
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        let bgPath = NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10)
+        if isDark {
+            NSColor(white: 0.10, alpha: 0.72).setFill()
+        } else {
+            NSColor(white: 1.0, alpha: 0.78).setFill()
+        }
+        bgPath.fill()
+
+        let hasDualLegend = (primaryLegend != nil && secondaryLegend != nil)
+        let leftPad: CGFloat = 42
+        let rightPad: CGFloat = 12
+        let topPad: CGFloat = hasDualLegend ? 22 : 14
+        let bottomPad: CGFloat = 22
+        let plotRect = NSRect(
+            x: leftPad,
+            y: bottomPad,
+            width: max(10, bounds.width - leftPad - rightPad),
+            height: max(10, bounds.height - topPad - bottomPad)
+        )
+
+        let allPoints = primaryPoints + secondaryPoints
+        guard !allPoints.isEmpty else {
+            drawEmptyState(in: bounds, text: "正在采集趋势数据…")
+            return
+        }
+
+        let values = allPoints.map { $0.1 }
+        var minVal = values.min() ?? 0
+        var maxVal = values.max() ?? 1
+
+        let minSpan: Double
+        switch metric {
+        case .co2: minSpan = 100
+        case .pm25, .pm10: minSpan = 10
+        case .tvoc: minSpan = 50
+        case .temperature, .humidity: minSpan = 2
+        case .formaldehyde: minSpan = 0.02
+        }
+
+        if (maxVal - minVal) < minSpan {
+            let mid = (maxVal + minVal) / 2.0
+            minVal = max(0, mid - minSpan / 2.0)
+            maxVal = minVal + minSpan
+        } else {
+            let pad = (maxVal - minVal) * 0.12
+            minVal = max(0, minVal - pad)
+            maxVal += pad
+        }
+
+        let span = max(0.0001, maxVal - minVal)
+
+        let gridAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+
+        ctx.saveGState()
+        ctx.setLineWidth(0.6)
+        ctx.setStrokeColor(NSColor.separatorColor.withAlphaComponent(0.45).cgColor)
+        ctx.setLineDash(phase: 0, lengths: [2.5, 2.5])
+
+        for i in 0...2 {
+            let frac = CGFloat(i) / 2.0
+            let y = plotRect.minY + plotRect.height * frac
+            ctx.move(to: CGPoint(x: plotRect.minX, y: y))
+            ctx.addLine(to: CGPoint(x: plotRect.maxX, y: y))
+            ctx.strokePath()
+
+            let labelVal = minVal + Double(frac) * span
+            let labelStr = formatAxisValue(labelVal) as NSString
+            let size = labelStr.size(withAttributes: gridAttrs)
+            labelStr.draw(
+                at: NSPoint(x: plotRect.minX - size.width - 6, y: y - size.height / 2.0),
+                withAttributes: gridAttrs
+            )
+        }
+        ctx.restoreGState()
+
+        if metric == .co2 && 1000 > minVal && 1000 < maxVal {
+            let y = plotRect.minY + CGFloat((1000 - minVal) / span) * plotRect.height
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor.systemOrange.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.setLineDash(phase: 0, lengths: [4, 3])
+            ctx.move(to: CGPoint(x: plotRect.minX, y: y))
+            ctx.addLine(to: CGPoint(x: plotRect.maxX, y: y))
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        let allTimes = allPoints.map { $0.0.timeIntervalSince1970 }
+        let firstTime = allTimes.min() ?? 0
+        let lastTime = allTimes.max() ?? firstTime
+        let timeSpan = max(1.0, lastTime - firstTime)
+
+        let primaryColor = primaryStrokeColor(for: metric, latestValue: primaryPoints.last?.1 ?? 0)
+        let secondaryColor = NSColor.systemPurple
+
+        if highlightedSlot == .primary {
+            if !secondaryPoints.isEmpty {
+                drawSeries(ctx: ctx, points: secondaryPoints, plotRect: plotRect, firstTime: firstTime, lastTime: lastTime, timeSpan: timeSpan, minVal: minVal, span: span, color: secondaryColor, dashed: true, withFill: false)
+            }
+            if !primaryPoints.isEmpty {
+                drawSeries(ctx: ctx, points: primaryPoints, plotRect: plotRect, firstTime: firstTime, lastTime: lastTime, timeSpan: timeSpan, minVal: minVal, span: span, color: primaryColor, dashed: false, withFill: true)
+            }
+        } else {
+            if !primaryPoints.isEmpty {
+                drawSeries(ctx: ctx, points: primaryPoints, plotRect: plotRect, firstTime: firstTime, lastTime: lastTime, timeSpan: timeSpan, minVal: minVal, span: span, color: primaryColor.withAlphaComponent(0.75), dashed: true, withFill: false)
+            }
+            if !secondaryPoints.isEmpty {
+                drawSeries(ctx: ctx, points: secondaryPoints, plotRect: plotRect, firstTime: firstTime, lastTime: lastTime, timeSpan: timeSpan, minVal: minVal, span: span, color: secondaryColor, dashed: false, withFill: true)
+            }
+        }
+
+        if let pLabel = primaryLegend, let sLabel = secondaryLegend {
+            drawLegend(ctx: ctx, in: bounds, primaryText: pLabel, primaryColor: primaryColor, secondaryText: sLabel, secondaryColor: secondaryColor)
+        }
+
+        let startLabel: String
+        if allPoints.count <= 1 || lastTime <= firstTime {
+            startLabel = "首条样本"
+        } else {
+            let mins = Int((lastTime - firstTime) / 60.0)
+            if mins >= 1 {
+                startLabel = "-\(mins)分钟"
+            } else {
+                startLabel = "-\(Int(lastTime - firstTime))秒"
+            }
+        }
+        (startLabel as NSString).draw(at: NSPoint(x: plotRect.minX, y: 4), withAttributes: gridAttrs)
+
+        let nowStr = "现在" as NSString
+        let nowSize = nowStr.size(withAttributes: gridAttrs)
+        nowStr.draw(at: NSPoint(x: plotRect.maxX - nowSize.width, y: 4), withAttributes: gridAttrs)
+    }
+
+    private func drawSeries(
+        ctx: CGContext,
+        points: [(Date, Double)],
+        plotRect: NSRect,
+        firstTime: TimeInterval,
+        lastTime: TimeInterval,
+        timeSpan: TimeInterval,
+        minVal: Double,
+        span: Double,
+        color: NSColor,
+        dashed: Bool,
+        withFill: Bool
+    ) {
+        let cgPoints: [CGPoint] = points.enumerated().map { idx, item in
+            let x: CGFloat
+            if points.count == 1 && lastTime <= firstTime {
+                x = plotRect.maxX
+            } else if lastTime > firstTime {
+                let tFrac = (item.0.timeIntervalSince1970 - firstTime) / timeSpan
+                x = plotRect.minX + CGFloat(tFrac) * plotRect.width
+            } else {
+                let iFrac = CGFloat(idx) / CGFloat(max(1, points.count - 1))
+                x = plotRect.minX + iFrac * plotRect.width
+            }
+            let yFrac = (item.1 - minVal) / span
+            let y = plotRect.minY + CGFloat(yFrac) * plotRect.height
+            return CGPoint(x: x, y: y)
+        }
+
+        if cgPoints.count >= 2 {
+            if withFill {
+                ctx.saveGState()
+                let fillPath = CGMutablePath()
+                fillPath.move(to: CGPoint(x: cgPoints.first!.x, y: plotRect.minY))
+                for p in cgPoints {
+                    fillPath.addLine(to: p)
+                }
+                fillPath.addLine(to: CGPoint(x: cgPoints.last!.x, y: plotRect.minY))
+                fillPath.closeSubpath()
+                ctx.addPath(fillPath)
+                ctx.clip()
+
+                let colors = [
+                    color.withAlphaComponent(0.28).cgColor,
+                    color.withAlphaComponent(0.02).cgColor
+                ] as CFArray
+                if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0]) {
+                    ctx.drawLinearGradient(gradient, start: CGPoint(x: 0, y: plotRect.maxY), end: CGPoint(x: 0, y: plotRect.minY), options: [])
+                }
+                ctx.restoreGState()
+            }
+
+            ctx.saveGState()
+            ctx.setStrokeColor(color.cgColor)
+            ctx.setLineWidth(dashed ? 1.6 : 2.0)
+            ctx.setLineJoin(.round)
+            ctx.setLineCap(.round)
+            if dashed {
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+            }
+            ctx.beginPath()
+            ctx.move(to: cgPoints[0])
+            for p in cgPoints.dropFirst() {
+                ctx.addLine(to: p)
+            }
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        if let lastPt = cgPoints.last {
+            ctx.saveGState()
+            ctx.setFillColor(color.cgColor)
+            ctx.fillEllipse(in: CGRect(x: lastPt.x - 3.4, y: lastPt.y - 3.4, width: 6.8, height: 6.8))
+            ctx.setStrokeColor(NSColor.controlBackgroundColor.cgColor)
+            ctx.setLineWidth(1.3)
+            ctx.strokeEllipse(in: CGRect(x: lastPt.x - 3.4, y: lastPt.y - 3.4, width: 6.8, height: 6.8))
+            ctx.restoreGState()
+        }
+    }
+
+    private func drawLegend(
+        ctx: CGContext,
+        in bounds: NSRect,
+        primaryText: String,
+        primaryColor: NSColor,
+        secondaryText: String,
+        secondaryColor: NSColor
+    ) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        let y = bounds.height - 14
+        var x: CGFloat = 44
+
+        ctx.saveGState()
+        ctx.setFillColor(primaryColor.cgColor)
+        ctx.fillEllipse(in: CGRect(x: x, y: y + 2, width: 6, height: 6))
+        ctx.restoreGState()
+        x += 9
+        let pStr = primaryText as NSString
+        pStr.draw(at: NSPoint(x: x, y: y - 1), withAttributes: attrs)
+        x += pStr.size(withAttributes: attrs).width + 14
+
+        ctx.saveGState()
+        ctx.setFillColor(secondaryColor.cgColor)
+        ctx.fillEllipse(in: CGRect(x: x, y: y + 2, width: 6, height: 6))
+        ctx.restoreGState()
+        x += 9
+        (secondaryText as NSString).draw(at: NSPoint(x: x, y: y - 1), withAttributes: attrs)
+    }
+
+    private func drawEmptyState(in bounds: NSRect, text: String) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        let nsText = text as NSString
+        let size = nsText.size(withAttributes: attrs)
+        nsText.draw(at: NSPoint(x: (bounds.width - size.width) / 2.0, y: (bounds.height - size.height) / 2.0), withAttributes: attrs)
+    }
+
+    private func formatAxisValue(_ value: Double) -> String {
+        switch metric {
+        case .co2, .pm25, .pm10, .tvoc:
+            return String(Int(value.rounded()))
+        case .temperature, .humidity:
+            return String(format: "%.1f", value)
+        case .formaldehyde:
+            return String(format: "%.2f", value)
+        }
+    }
+
+    private func primaryStrokeColor(for metric: MetricKey, latestValue: Double) -> NSColor {
+        switch metric {
+        case .co2:
+            if latestValue >= 1500 { return .systemRed }
+            if latestValue >= 1000 { return .systemOrange }
+            return .systemGreen
+        case .pm25, .pm10:
+            if latestValue >= 75 { return .systemRed }
+            if latestValue >= 35 { return .systemOrange }
+            return .systemTeal
+        case .tvoc:
+            if latestValue >= 500 { return .systemOrange }
+            return .systemIndigo
+        case .temperature:
+            return .systemOrange
+        case .humidity:
+            return .systemBlue
+        case .formaldehyde:
+            if latestValue >= 0.1 { return .systemRed }
+            return .systemPink
+        }
+    }
+}

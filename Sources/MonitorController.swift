@@ -43,6 +43,7 @@ final class MonitorController {
 
     let primaryHistory = HistoryRingBuffer(maxDuration: 3600, maxCapacity: 720)
     let secondaryHistory = HistoryRingBuffer(maxDuration: 3600, maxCapacity: 720)
+    let archive: HistoryArchive?
 
     private(set) var settings: AppSettings
     private(set) var primaryState: AirMonitorState = .loading
@@ -71,13 +72,14 @@ final class MonitorController {
             primaryClient: SensorAPIClient(), secondaryClient: SensorAPIClient(),
             defaults: .standard,
             notifications: Bundle.main.bundleURL.pathExtension == "app" ? UNUserNotificationCenter.current() : nil,
-            workspace: NSWorkspace.shared.notificationCenter
+            workspace: NSWorkspace.shared.notificationCenter, archive: .local()
         )
     }
 
     init(primaryClient: MonitorSensorClient, secondaryClient: MonitorSensorClient,
          defaults: UserDefaults, notifications: MonitorNotifications?,
-         workspace: NotificationCenter, now: @escaping () -> Date = Date.init) {
+         workspace: NotificationCenter, archive: HistoryArchive? = nil, now: @escaping () -> Date = Date.init) {
+        self.archive = archive
         self.primaryClient = primaryClient
         self.secondaryClient = secondaryClient
         self.defaults = defaults
@@ -192,6 +194,7 @@ final class MonitorController {
 
     private func fetchAllActive() {
         guard !isSleeping, !settings.host(for: .primary).isEmpty else { return }
+        archive?.rotateIfNeeded(at: now())
         fetch(slot: .primary)
         if settings.isDualActive {
             fetch(slot: .secondary)
@@ -221,7 +224,9 @@ final class MonitorController {
                 switch outcome {
                 case .snapshot(let snapshot):
                     guard snapshot.deviceHost == targetHost else { return }
-                    self.history(for: slot).append(from: snapshot)
+                    if let sample = self.history(for: slot).append(from: snapshot) {
+                        self.archive?.record(sample, host: snapshot.deviceHost, slot: slot)
+                    }
                     newState = .connected(snapshot)
                 case .unmatched(let endpoint, let rawJSON):
                     newState = .unmatched(endpoint: endpoint, rawJSON: rawJSON, timestamp: now)

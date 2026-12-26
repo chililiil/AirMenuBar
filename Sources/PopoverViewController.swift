@@ -485,6 +485,7 @@ final class PopoverViewController: NSViewController {
     private let controller: MonitorController
 
     var onOpenSettings: (() -> Void)?
+    var onOpenHistory: ((MetricKey, SensorSlot) -> Void)?
     var onQuit: (() -> Void)?
 
     private var activeSlot: SensorSlot = .primary
@@ -698,7 +699,17 @@ final class PopoverViewController: NSViewController {
         // 4. 趋势图区域
         chartCaptionLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         chartCaptionLabel.textColor = .secondaryLabelColor
-        mainStack.addArrangedSubview(chartCaptionLabel)
+        chartCaptionLabel.lineBreakMode = .byTruncatingTail
+        chartCaptionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let history = NSButton(title: "历史记录…", target: self, action: #selector(handleHistory))
+        history.controlSize = .small
+        history.bezelStyle = .inline
+        history.toolTip = "查看最近 24 小时、7 天或 30 天，导出 CSV 和管理本地记录"
+        history.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let chartHeader = NSStackView(views: [chartCaptionLabel, NSView(), history])
+        chartHeader.alignment = .centerY
+        mainStack.addArrangedSubview(chartHeader)
+        chartHeader.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
         configureSegmentedControl(metrics: MetricKey.primarySix)
         chartSegmented.controlSize = .small
@@ -952,8 +963,8 @@ final class PopoverViewController: NSViewController {
             hchoHeightConstraint?.constant = 0
         }
         // 双机中仅一台装有甲醛模块时，切换设备仍可查看这一小时内的有效样本。
-        let hasHCHO = !controller.primaryHistory.points(for: .formaldehyde).isEmpty ||
-            (controller.settings.isDualActive && !controller.secondaryHistory.points(for: .formaldehyde).isEmpty)
+        let hasHCHO = controller.primaryHistory.contains(.formaldehyde) ||
+            (controller.settings.isDualActive && controller.secondaryHistory.contains(.formaldehyde))
         let desired = hasHCHO ? MetricKey.primarySix + [.formaldehyde] : MetricKey.primarySix
         if chartMetrics != desired { configureSegmentedControl(metrics: desired) }
     }
@@ -971,7 +982,7 @@ final class PopoverViewController: NSViewController {
                 secondaryLegend: controller.settings.label(for: .secondary),
                 highlightedSlot: activeSlot
             )
-            chartCaptionLabel.stringValue = "\(selectedChartMetric.displayName)（\(unit)）· 双点近 1 小时趋势对比（\(pPts.count)/\(sPts.count) 点）"
+            chartCaptionLabel.stringValue = "\(selectedChartMetric.displayName)（\(unit)）· 近 1 小时（\(pPts.count)/\(sPts.count) 点）"
         } else {
             let pts = controller.primaryHistory.points(for: selectedChartMetric)
             chartView.update(metric: selectedChartMetric, primaryPoints: pts)
@@ -996,6 +1007,10 @@ final class PopoverViewController: NSViewController {
 
     @objc private func handleRefresh() {
         controller.refreshNow()
+    }
+
+    @objc private func handleHistory() {
+        onOpenHistory?(selectedChartMetric, activeSlot)
     }
 
     @objc private func handleCopyJSON() {

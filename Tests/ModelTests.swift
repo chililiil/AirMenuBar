@@ -52,6 +52,27 @@ func testModels() {
     add(age: 15, value: 5)
     check(history.points(for: .pm25).map(\.1) == [3, 5], "时钟回拨时不混入未来样本")
 
+    // 用直接过滤的序列核对不同容量、回拨、跨过整段空档、绕回和重置。
+    for capacity in [0, 1, 7, 23] {
+        let ring = HistoryRingBuffer(maxDuration: 47, maxCapacity: capacity)
+        var elapsed = 0
+        var reference: [(Int, Double)] = []
+        var matches = true
+        for i in 0..<125 {
+            elapsed += (i % 37 == 0 ? 75 : (i % 17 == 0 ? -9 : i % 6))
+            if i % 63 == 0 { ring.clear(); reference.removeAll() }
+            let timestamp = now.addingTimeInterval(Double(elapsed))
+            ring.append(from: sampleSnapshot("{\"pm25\":\(i)}", date: timestamp))
+            reference = reference.filter { $0.0 >= elapsed - 47 && $0.0 <= elapsed }
+            reference.append((elapsed, Double(i)))
+            reference = Array(reference.suffix(capacity))
+            if ring.points(for: .pm25, referenceDate: timestamp).map(\.1) != reference.map(\.1)
+                || ring.contains(.pm25, referenceDate: timestamp) != !reference.isEmpty
+                || ring.contains(.formaldehyde, referenceDate: timestamp) { matches = false }
+        }
+        check(matches, "环形队列与参考序列一致，容量 \(capacity)")
+    }
+
     for values in [[-10.0], [-9, -5, -2], [-1, 1], [-4, -3.9], [0, 0], [1.0, 20]] {
         let range = TrendScale.range(metric: .temperature, values: values)
         check(range.upperBound > range.lowerBound && values.allSatisfy(range.contains), "温度轴包含实际采样范围 \(values)")

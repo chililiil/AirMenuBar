@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private let popover = NSPopover()
     private var popoverVC: PopoverViewController!
     private var settingsWindowController: SettingsWindowController?
+    private var historyWindowController: HistoryWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -24,6 +25,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         controller.start()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        controller.archive?.flush()
+    }
+
     // 设置窗口处于前台时也展示用户主动请求的通知。
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
@@ -34,7 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func refreshUI() {
         updateStatusItemTitle()
-        popoverVC.renderAll()
+        if popover.isShown { popoverVC.renderAll() }
+        historyWindowController?.refreshIfNeeded()
     }
 
     /// 配置标准 Edit 菜单，确保设置窗口输入框内 Cmd+C / Cmd+V / Cmd+A / Cmd+X 正常工作
@@ -77,6 +83,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             self?.closePopover()
             self?.openSettingsWindow()
         }
+        popoverVC.onOpenHistory = { [weak self] metric, slot in
+            self?.closePopover()
+            self?.openHistory(metric: metric, slot: slot)
+        }
         popoverVC.onQuit = {
             NSApp.terminate(nil)
         }
@@ -113,6 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         refreshItem.target = self
         if !controller.settings.deviceHost.isEmpty { menu.addItem(refreshItem) }
 
+        let historyItem = NSMenuItem(title: "历史记录…", action: #selector(handleHistory), keyEquivalent: "")
+        historyItem.target = self
+        menu.addItem(historyItem)
+
         let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(handleContextSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -136,6 +150,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         openSettingsWindow()
     }
 
+    @objc private func handleHistory() {
+        openHistory()
+    }
+
+    private func openHistory(metric: MetricKey? = nil, slot: SensorSlot? = nil) {
+        guard let archive = controller.archive else { return }
+        if historyWindowController == nil {
+            let window = HistoryWindowController(controller: controller, archive: archive)
+            window.onClose = { [weak self] in self?.historyWindowController = nil }
+            window.onClear = { [weak self] in self?.refreshUI() }
+            historyWindowController = window
+        }
+        historyWindowController?.showAndActivate(metric: metric, slot: slot)
+    }
+
     @objc private func handleContextQuit() {
         NSApp.terminate(nil)
     }
@@ -154,6 +183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func openSettingsWindow() {
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(controller: controller)
+            settingsWindowController?.onOpenHistory = { [weak self] in self?.openHistory() }
         }
         settingsWindowController?.showAndActivate()
     }
@@ -168,7 +198,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             settings: controller.settings, primary: controller.primaryState, secondary: controller.secondaryState,
             attributes: [.font: font]
         )
-        button.toolTip = "\(AppIdentity.displayName)\n\(tooltipText())"
+        let warning = controller.archive?.warning.map { "\n\($0)" } ?? ""
+        button.toolTip = "\(AppIdentity.displayName)\n\(tooltipText())\(warning)"
     }
 
     private func tooltipText() -> String {

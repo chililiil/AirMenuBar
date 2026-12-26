@@ -60,6 +60,7 @@ enum MetricKey: String, CaseIterable, Codable {
 
     // 图表、菜单栏和告警共用下列单位，不把 °F、mg/m³ 等直接当成 °C、ppm。
     func accepts(unit: String) -> Bool {
+        if unit == defaultUnit { return true }
         let normalized = unit.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased().replacingOccurrences(of: "μ", with: "µ")
             .replacingOccurrences(of: "³", with: "3")
@@ -238,9 +239,24 @@ enum AirMonitorState: Equatable {
     }
 }
 
-struct HistorySample {
+struct HistorySample: Sendable {
     let timestamp: Date
-    let values: [MetricKey: Double]
+    // 固定长度避免每次采样为字典分配内存。NaN 仅表示缺测，不参与计算。
+    let values: SIMD8<Double>
+
+    init?(snapshot: AirQualitySnapshot) {
+        var values = SIMD8<Double>(repeating: .nan)
+        var any = false
+        for (index, key) in MetricKey.stored.enumerated() {
+            if let value = snapshot.usableValue(for: key) {
+                values[index] = value
+                any = true
+            }
+        }
+        guard any else { return nil }
+        timestamp = snapshot.timestamp
+        self.values = values
+    }
 }
 
 /// 纯内存环形缓冲区（默认保留最近 1 小时数据，不写磁盘）
@@ -248,61 +264,69 @@ final class HistoryRingBuffer {
     private let maxDuration: TimeInterval
     private let maxCapacity: Int
     private var samples: [HistorySample] = []
+    private var head = 0
+    private var length = 0
 
     init(maxDuration: TimeInterval = 3600, maxCapacity: Int = 720) {
         self.maxDuration = maxDuration
-        self.maxCapacity = maxCapacity
+        self.maxCapacity = max(0, maxCapacity)
     }
 
-    func append(from snapshot: AirQualitySnapshot) {
-        var dict: [MetricKey: Double] = [:]
-        for key in MetricKey.allCases {
-            if let value = snapshot.usableValue(for: key) {
-                dict[key] = value
-            }
-        }
-        guard !dict.isEmpty else { return }
-
-        if let last = samples.last, last.timestamp > snapshot.timestamp {
-            prune(referenceDate: snapshot.timestamp)
-        }
-        samples.append(HistorySample(timestamp: snapshot.timestamp, values: dict))
+    @discardableResult
+    func append(from snapshot: AirQualitySnapshot) -> HistorySample? {
+        guard let sample = HistorySample(snapshot: snapshot) else { return nil }
+        guard maxCapacity > 0 else { return sample }
         prune(referenceDate: snapshot.timestamp)
+        // 首次填充后就地覆盖最旧的点，不为每次轮询移动整段样本。
+        if length == maxCapacity {
+            head = (head + 1) % maxCapacity
+            length -= 1
+        }
+        let tail = (head + length) % maxCapacity
+        if tail == samples.count { samples.append(sample) }
+        else { samples[tail] = sample }
+        length += 1
+        return sample
     }
 
     func prune(referenceDate: Date = Date()) {
         let cutoff = referenceDate.addingTimeInterval(-maxDuration)
         // 系统时钟回拨时，丢弃时间轴上处于未来的点。
-        while let last = samples.last, last.timestamp > referenceDate {
-            samples.removeLast()
+        while length > 0 && samples[(head + length - 1) % maxCapacity].timestamp > referenceDate {
+            length -= 1
         }
-        if let firstValidIdx = samples.firstIndex(where: { $0.timestamp >= cutoff }) {
-            if firstValidIdx > 0 {
-                samples.removeFirst(firstValidIdx)
-            }
-        } else {
-            samples.removeAll()
+        while length > 0 && samples[head].timestamp < cutoff {
+            head = (head + 1) % maxCapacity
+            length -= 1
         }
-        if samples.count > maxCapacity {
-            samples.removeFirst(samples.count - maxCapacity)
-        }
+        if length == 0 { head = 0 }
+    }
+
+    func contains(_ key: MetricKey, referenceDate: Date = Date()) -> Bool {
+        prune(referenceDate: referenceDate)
+        guard let index = MetricKey.stored.firstIndex(of: key) else { return false }
+        return (0..<length).contains { samples[(head + $0) % maxCapacity].values[index].isFinite }
     }
 
     func points(for key: MetricKey, referenceDate: Date = Date()) -> [(Date, Double)] {
         prune(referenceDate: referenceDate)
-        return samples.compactMap { sample in
-            guard let v = sample.values[key] else { return nil }
-            return (sample.timestamp, v)
+        guard let index = MetricKey.stored.firstIndex(of: key) else { return [] }
+        return (0..<length).compactMap { offset in
+            let sample = samples[(head + offset) % maxCapacity]
+            let value = sample.values[index]
+            return value.isFinite ? (sample.timestamp, value) : nil
         }
     }
 
     var count: Int {
         prune()
-        return samples.count
+        return length
     }
 
     func clear() {
         samples.removeAll()
+        head = 0
+        length = 0
     }
 }
 

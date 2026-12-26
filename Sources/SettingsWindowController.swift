@@ -57,6 +57,12 @@ struct SettingsForm {
 }
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
+    var onOpenHistory: (() -> Void)?
+
+    @objc private func handleHistory() {
+        onOpenHistory?()
+    }
+
     private let controller: MonitorController
 
     private let primaryLabelField = NSTextField()
@@ -304,6 +310,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         intervalRow.addArrangedSubview(intervalField)
         intervalRow.addArrangedSubview(intervalStepper)
         intervalRow.addArrangedSubview(intervalRangeLbl)
+        let history = NSButton(title: "历史与存储…", target: self, action: #selector(handleHistory))
+        history.controlSize = .small
+        intervalRow.addArrangedSubview(history)
         rootStack.addArrangedSubview(intervalRow)
 
         rootStack.addArrangedSubview(makeSeparator())

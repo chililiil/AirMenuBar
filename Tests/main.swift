@@ -20,10 +20,15 @@ private func run(_ title: String, _ suite: () -> Void) {
     print("\(title)  \(checks - start) 项，\(failures - previous) 项失败")
 }
 
+if CommandLine.arguments.contains("--benchmark") {
+    run("历史记录负载测试", benchmarkHistory)
+    if !CommandLine.arguments.contains("--ui") { exit(failures == 0 ? 0 : 1) }
+}
 run("JSON / MessagePack", testParser)
 run("设置与扫描填充", testSettings)
 run("监控和通知", testMonitor)
 run("地址与趋势", testModels)
+run("低写入历史与导出", testHistory)
 run("菜单栏", testStatus)
 run("网络会话（内存模拟）", testNetwork)
 if CommandLine.arguments.contains("--ui") { run("AppKit 离屏界面", testInterface) }

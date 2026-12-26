@@ -7,11 +7,16 @@ func testInterface() {
     NSApp.setActivationPolicy(.accessory)
     let domain = "AirMenuBar.ui-tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: domain)!
-    defer { defaults.removePersistentDomain(forName: domain) }
+    let root = FileManager.default.temporaryDirectory.appending(path: domain, directoryHint: .isDirectory)
+    let archive = HistoryArchive(fileURL: root.appending(path: "history.bin"), defaults: defaults)
+    defer {
+        defaults.removePersistentDomain(forName: domain)
+        try? FileManager.default.removeItem(at: root)
+    }
     let primary = MonitorClientStub()
     let secondary = MonitorClientStub()
     let monitor = MonitorController(primaryClient: primary, secondaryClient: secondary,
-                                    defaults: defaults, notifications: nil, workspace: NotificationCenter())
+                                    defaults: defaults, notifications: nil, workspace: NotificationCenter(), archive: archive)
 
     func descendants(_ root: NSView) -> [NSView] {
         [root] + root.subviews.flatMap { descendants($0) }
@@ -41,6 +46,10 @@ func testInterface() {
     }
     render(settingsView, "设置")
     let controls = descendants(settingsView)
+    var storageOpened = false
+    settingsWindow.onOpenHistory = { storageOpened = true }
+    controls.compactMap { $0 as? NSButton }.first { $0.title == "历史与存储…" }?.performClick(nil)
+    check(storageOpened, "设置中可以先管理历史存储")
     guard let save = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "保存" }),
           let dual = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title.hasPrefix("开启双传感器") }),
           let firstField = controls.compactMap({ $0 as? NSTextField }).first(where: { $0.placeholderString?.hasPrefix("IP，") == true }),
@@ -84,6 +93,10 @@ func testInterface() {
         render(view, "浅色负温度")
         check(labels(view).contains { $0.hasPrefix("温度（°C）") }, "切换到温度图")
     }
+    var selection: (MetricKey, SensorSlot)?
+    panel.onOpenHistory = { selection = ($0, $1) }
+    descendants(view).compactMap { $0 as? NSButton }.first { $0.title == "历史记录…" }?.performClick(nil)
+    check(selection?.0 == .temperature && selection?.1 == .primary, "面板历史入口携带当前指标和设备")
     monitor.refreshNow()
     primary.respond(.failure(reason: "测试断线"))
     drainMonitorCallbacks()
@@ -92,4 +105,76 @@ func testInterface() {
     check(!offline.contains { $0.contains("CO₂ 788") || $0.contains("0.046 mg/m³") },
           "离线对比行和甲醛横条不应继续展示旧值")
     check(offline.contains { $0.contains("上次成功采样") }, "对缓存值明确标注")
+
+    let history = HistoryWindowController(controller: monitor, archive: archive)
+    guard let historyView = history.window?.contentView else { check(false, "历史窗口必须有内容"); return }
+    let elements = descendants(historyView)
+    let segments = elements.compactMap { $0 as? NSSegmentedControl }
+    let buttons = elements.compactMap { $0 as? NSButton }
+    guard let ranges = segments.first(where: { $0.segmentCount == 3 }),
+          let metrics = segments.first(where: { $0.segmentCount == 7 }),
+          let slots = segments.first(where: { $0.segmentCount == 2 }),
+          let enabled = buttons.first(where: { $0.title == "本地保存历史" }),
+          let export = buttons.first(where: { $0.title == "导出 CSV…" }),
+          let graph = elements.compactMap({ $0 as? TrendChartView }).first
+    else { check(false, "历史窗口缺少控件"); return }
+    func select(_ control: NSSegmentedControl, _ index: Int) {
+        control.selectedSegment = index
+        _ = control.sendAction(control.action, to: control.target)
+    }
+    history.reload()
+    check(processUntil { export.isEnabled && labels(historyView).contains("788") }, "自动显示双机未持久化的历史")
+    render(historyView, "历史初次打开")
+    select(slots, 1)
+    check(labels(historyView).contains("1689"), "切换统计设备")
+    select(metrics, 4)
+    check(labels(historyView).contains("21.6"), "切换历史温度指标")
+    select(ranges, 1)
+    select(ranges, 2)
+    check(processUntil { export.isEnabled && labels(historyView).contains { $0.contains("/ 8640") } }, "快速切换时段时保留最新结果")
+    check(archive.writeCount == 0, "历史窗口不主动写盘")
+    historyView.appearance = NSAppearance(named: .darkAqua)
+    render(historyView, "历史深色")
+    let rightEdge = graph.convert(NSPoint(x: graph.bounds.width - 12, y: graph.bounds.midY), to: nil)
+    if let event = NSEvent.mouseEvent(with: .mouseMoved, location: rightEdge, modifierFlags: [], timestamp: 0,
+                                     windowNumber: history.window!.windowNumber, context: nil, eventNumber: 1,
+                                     clickCount: 0, pressure: 0) {
+        graph.mouseMoved(with: event)
+    }
+    check(labels(historyView).contains { $0.contains("-6.2 °C") && $0.contains("21.6 °C") }, "悬停查看双机读数和单位")
+    graph.onInspect?(nil, nil, nil)
+    enabled.performClick(nil)
+    check(!archive.enabled && labels(historyView).contains { $0.hasPrefix("仅内存") }, "关闭持久化操作即时生效")
+    check(archive.writeCount == 1, "停用时补存当前小时")
+    enabled.performClick(nil)
+    check(archive.enabled && archive.writeCount == 1, "重新启用不重复写入")
+
+    // 在模拟的双机曲线中保留断档和孤立点。
+    let end = Int(Date().timeIntervalSince1970) / 300 * 300
+    for i in 1..<288 where !(75...99).contains(i) && !(101...114).contains(i) {
+        let timestamp = Date(timeIntervalSince1970: Double(end - (288 - i) * 300))
+        for slot in SensorSlot.allCases {
+            let value = 740 + slot.rawValue * 240 + Int(sin(Double(i) / 16) * 180) + i % 25
+            let snap = sampleSnapshot("{\"co2\":\(value)}", date: timestamp, host: monitor.settings.host(for: slot))
+            archive.record(HistorySample(snapshot: snap)!, host: snap.deviceHost, slot: slot)
+        }
+    }
+    select(slots, 0)
+    select(metrics, 0)
+    select(ranges, 0)
+    check(processUntil { export.isEnabled && labels(historyView).contains { $0.contains("/ 288") } }, "双机 24 小时曲线正常加载")
+    historyView.appearance = NSAppearance(named: .aqua)
+    render(historyView, "历史浅色")
+    check(graph.bounds.height >= 130 && graph.bounds.width >= 600, "历史图表具有足够的绘制区域")
+    history.window?.setContentSize(NSSize(width: 660, height: 400))
+    render(historyView, "最小历史窗口")
+    check(graph.bounds.height >= 130 && graph.bounds.width == 620, "最小尺寸下历史窗口没有裁切")
+    history.window?.setContentSize(NSSize(width: 850, height: 560))
+    historyView.appearance = NSAppearance(named: .darkAqua)
+    render(historyView, "放大历史窗口")
+    check(graph.bounds.width == 810 && graph.bounds.height >= 300, "放大窗口时图表随窗口伸展")
+    var closed = false
+    history.onClose = { closed = true }
+    history.window?.close()
+    check(closed, "历史窗口关闭时通知持有者释放图表")
 }

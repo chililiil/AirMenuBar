@@ -237,7 +237,7 @@ final class HoverPillButton: NSButton {
                 if self.isDestructive {
                     self.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(isDark ? 0.30 : 0.16).cgColor
                     self.layer?.borderColor = NSColor.systemRed.withAlphaComponent(0.55).cgColor
-                    self.contentTintColor = isDark ? NSColor.systemRed : NSColor.systemRed
+                    self.contentTintColor = .systemRed
                 } else {
                     self.layer?.backgroundColor = (isDark
                         ? NSColor.white.withAlphaComponent(0.20)
@@ -396,7 +396,7 @@ final class MetricCardView: NSView {
         } else if let reading = reading, !reading.isUsable {
             valueLabel.stringValue = "--"
             valueLabel.textColor = .tertiaryLabelColor
-            unitLabel.stringValue = "无效/过期"
+            unitLabel.stringValue = metric.accepts(unit: reading.unit) ? "无效/过期" : "单位不符"
         } else {
             valueLabel.stringValue = "--"
             valueLabel.textColor = .tertiaryLabelColor
@@ -490,7 +490,7 @@ final class PopoverViewController: NSViewController {
     private var activeSlot: SensorSlot = .primary
 
     private let statusDot = NSView()
-    private let titleLabel = NSTextField(labelWithString: "AirMenuBar")
+    private let titleLabel = NSTextField(labelWithString: AppIdentity.displayName)
     private let subtitleLabel = NSTextField(labelWithString: "等待数据…")
 
     // 双传感器切换与对比栏（仅双传感器模式启用时显示）
@@ -579,8 +579,12 @@ final class PopoverViewController: NSViewController {
 
         titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
         titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         subtitleLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         subtitleLabel.textColor = .secondaryLabelColor
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let titleStack = NSStackView(views: [titleLabel, subtitleLabel])
         titleStack.orientation = .vertical
@@ -776,6 +780,7 @@ final class PopoverViewController: NSViewController {
             selectedChartMetric = .co2
             chartSegmented.selectedSegment = 0
         }
+        updateCardSelectionHighlights()
     }
 
     private func selectChartMetric(_ metric: MetricKey) {
@@ -815,22 +820,23 @@ final class PopoverViewController: NSViewController {
         switch state {
         case .loading:
             statusDot.layer?.backgroundColor = NSColor.systemGray.cgColor
-            titleLabel.stringValue = "\(slotPrefix)AirMenuBar"
-            subtitleLabel.stringValue = "正在连接 \(host)…"
+            titleLabel.stringValue = "\(slotPrefix)\(AppIdentity.displayName)"
+            subtitleLabel.stringValue = host.isEmpty ? "请在设置中填写检测仪地址" : "正在连接 \(host)…"
             alertBannerLabel.isHidden = true
             for key in MetricKey.primarySix {
                 metricCards[key]?.update(reading: nil, isStaleOffline: false)
             }
             updateFormaldehydeBanner(snapshot: nil)
-            metaLabel.stringValue = "设备 IP：\(host) · 等待首次响应"
+            metaLabel.stringValue = host.isEmpty ? "尚未配置设备" : "设备地址：\(host) · 等待首次响应"
 
         case .connected(let snap):
             statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-            let name = snap.deviceName ?? "Air Sensor"
-            let hw = snap.hardwareModel ?? "BRY88AX151K"
-            titleLabel.stringValue = settings.isDualActive ? "\(settings.label(for: activeSlot)) · \(hw)" : "\(name) · \(hw)"
+            let name = settings.isDualActive ? settings.label(for: activeSlot) : (snap.deviceName ?? "空气检测仪")
+            titleLabel.stringValue = AppIdentity.menuPrefix + [name, snap.hardwareModel].compactMap { $0 }.joined(separator: " · ")
             var subParts: [String] = []
-            if let ver = snap.firmwareVersion { subParts.append("v\(ver)") }
+            if let ver = snap.firmwareVersion, !ver.isEmpty {
+                subParts.append(ver.lowercased().hasPrefix("v") ? ver : "v\(ver)")
+            }
             if let rssi = snap.rssi { subParts.append("Wi-Fi \(rssi) dBm") }
             if let warmup = snap.co2WarmupRemaining, warmup > 0 {
                 subParts.append("CO₂ 预热剩余 \(warmup)s")
@@ -844,24 +850,24 @@ final class PopoverViewController: NSViewController {
             updateFormaldehydeBanner(snapshot: snap)
 
             let timeStr = Self.timeFormatter.string(from: snap.timestamp)
-            metaLabel.stringValue = "更新于 \(timeStr) · IP：\(snap.deviceHost)\n接口：\(snap.endpointPath)"
+            metaLabel.stringValue = "更新于 \(timeStr) · 地址：\(snap.deviceHost)\n接口：\(snap.endpointPath)"
 
         case .unmatched(let endpoint, _, let ts):
             statusDot.layer?.backgroundColor = NSColor.systemYellow.cgColor
-            titleLabel.stringValue = "\(slotPrefix)AirMenuBar"
-            subtitleLabel.stringValue = "已响应但未匹配到传感器字段"
-            alertBannerLabel.stringValue = "收到可解析 JSON，但未找到已知传感器字段。可点击下方“复制 JSON”排查。"
+            titleLabel.stringValue = "\(slotPrefix)\(AppIdentity.displayName)"
+            subtitleLabel.stringValue = "未获得可识别的传感器数据"
+            alertBannerLabel.stringValue = "设备返回错误或数据格式不匹配，可点“复制 JSON”查看响应。"
             alertBannerLabel.isHidden = false
             for key in MetricKey.primarySix {
                 metricCards[key]?.update(reading: nil, isStaleOffline: false)
             }
             updateFormaldehydeBanner(snapshot: nil)
             let timeStr = Self.timeFormatter.string(from: ts)
-            metaLabel.stringValue = "时间：\(timeStr) · IP：\(host)\n接口：\(endpoint)"
+            metaLabel.stringValue = "时间：\(timeStr) · 地址：\(host)\n接口：\(endpoint)"
 
         case .authRequired(let statusCode, let endpoint, let ts):
             statusDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-            titleLabel.stringValue = "\(slotPrefix)AirMenuBar"
+            titleLabel.stringValue = "\(slotPrefix)\(AppIdentity.displayName)"
             subtitleLabel.stringValue = "设备接口需要鉴权（HTTP \(statusCode)）"
             alertBannerLabel.stringValue = "接口返回 HTTP \(statusCode)，当前版本未配置鉴权凭据，请在设备 WebUI 检查访问设置。"
             alertBannerLabel.isHidden = false
@@ -870,29 +876,32 @@ final class PopoverViewController: NSViewController {
             }
             updateFormaldehydeBanner(snapshot: nil)
             let timeStr = Self.timeFormatter.string(from: ts)
-            metaLabel.stringValue = "时间：\(timeStr) · IP：\(host)\n接口：\(endpoint)"
+            metaLabel.stringValue = "时间：\(timeStr) · 地址：\(host)\n接口：\(endpoint)"
 
         case .offline(let reason, let lastSnap, let ts):
             statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-            titleLabel.stringValue = "\(slotPrefix)离线"
+            titleLabel.stringValue = "\(AppIdentity.menuPrefix)\(slotPrefix)离线"
             subtitleLabel.stringValue = reason
-            alertBannerLabel.stringValue = "连接中断（\(reason)），将按设定间隔自动重试。"
+            alertBannerLabel.stringValue = lastSnap == nil ? "连接中断，将自动重试。" : "灰色读数为上次成功采样，当前设备离线。"
             alertBannerLabel.isHidden = false
 
             for key in MetricKey.primarySix {
                 metricCards[key]?.update(reading: lastSnap?.reading(for: key), isStaleOffline: true)
             }
-            updateFormaldehydeBanner(snapshot: lastSnap)
+            updateFormaldehydeBanner(snapshot: nil)
 
             let timeStr = Self.timeFormatter.string(from: ts)
             if let last = lastSnap {
                 let lastStr = Self.timeFormatter.string(from: last.timestamp)
-                metaLabel.stringValue = "最近尝试 \(timeStr)（上次成功 \(lastStr)）\nIP：\(host) · 接口：\(last.endpointPath)"
+                metaLabel.stringValue = "最近尝试 \(timeStr)（上次成功 \(lastStr)）\n地址：\(host) · 接口：\(last.endpointPath)"
             } else {
-                metaLabel.stringValue = "最近尝试 \(timeStr) · IP：\(host)"
+                metaLabel.stringValue = "最近尝试 \(timeStr) · 地址：\(host)"
             }
         }
 
+        titleLabel.toolTip = titleLabel.stringValue
+        subtitleLabel.toolTip = subtitleLabel.stringValue
+        metaLabel.toolTip = metaLabel.stringValue
         updateChart()
     }
 
@@ -901,7 +910,7 @@ final class PopoverViewController: NSViewController {
         switch controller.state(for: slot) {
         case .connected(let snap):
             if let co2 = snap.usableValue(for: .co2) {
-                return "\(label) · \(Int(co2.rounded()))"
+                return "\(label) · \(MetricKey.co2.formatValue(co2))"
             }
             return "\(label) · 在线"
         case .offline:
@@ -917,12 +926,12 @@ final class PopoverViewController: NSViewController {
 
     private func buildDualComparisonLine() -> String {
         let s = controller.settings
-        let pSnap = controller.primaryState.latestSnapshot
-        let sSnap = controller.secondaryState.latestSnapshot
+        let pSnap = controller.primaryState.liveSnapshot
+        let sSnap = controller.secondaryState.liveSnapshot
 
         func brief(_ label: String, _ snap: AirQualitySnapshot?) -> String {
             guard let snap = snap else { return "\(label) --" }
-            let co2 = snap.usableValue(for: .co2).map { "CO₂ \(Int($0.rounded()))" } ?? "CO₂ --"
+            let co2 = snap.usableValue(for: .co2).map { "CO₂ \(MetricKey.co2.formatValue($0))" } ?? "CO₂ --"
             let temp = snap.usableValue(for: .temperature).map { String(format: "%.1f°C", $0) } ?? "--°C"
             return "\(label) \(co2) · \(temp)"
         }
@@ -938,18 +947,15 @@ final class PopoverViewController: NSViewController {
             hchoGlassView.isHidden = false
             hchoHeightConstraint?.constant = 30
 
-            let desired = MetricKey.primarySix + [.formaldehyde]
-            if chartMetrics != desired {
-                configureSegmentedControl(metrics: desired)
-            }
         } else {
             hchoGlassView.isHidden = true
             hchoHeightConstraint?.constant = 0
-
-            if chartMetrics != MetricKey.primarySix {
-                configureSegmentedControl(metrics: MetricKey.primarySix)
-            }
         }
+        // 双机中仅一台装有甲醛模块时，切换设备仍可查看这一小时内的有效样本。
+        let hasHCHO = !controller.primaryHistory.points(for: .formaldehyde).isEmpty ||
+            (controller.settings.isDualActive && !controller.secondaryHistory.points(for: .formaldehyde).isEmpty)
+        let desired = hasHCHO ? MetricKey.primarySix + [.formaldehyde] : MetricKey.primarySix
+        if chartMetrics != desired { configureSegmentedControl(metrics: desired) }
     }
 
     private func updateChart() {

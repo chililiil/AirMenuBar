@@ -26,7 +26,11 @@ final class DeviceScanner {
     private let lock = NSLock()
     private var cancelled = false
 
-    init() {
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+            return
+        }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 1.2
         config.timeoutIntervalForResource = 2.0
@@ -45,10 +49,10 @@ final class DeviceScanner {
     }
 
     func scan(
+        targets: [String] = DeviceScanner.localCandidateIPs(),
         onProgress: @escaping (_ done: Int, _ total: Int) -> Void,
         completion: @escaping (_ devices: [DiscoveredSensorDevice], _ cancelled: Bool) -> Void
     ) {
-        let targets = Self.localCandidateIPs()
         guard !targets.isEmpty else {
             DispatchQueue.main.async { completion([], false) }
             return
@@ -68,12 +72,16 @@ final class DeviceScanner {
             let total = targets.count
 
             for ip in targets {
+                semaphore.wait()
                 self.lock.lock()
                 let isCancelled = self.cancelled
                 self.lock.unlock()
-                if isCancelled { break }
+                if isCancelled {
+                    // 这次 wait 没有启动任务，不能靠完成回调归还并发槽位。
+                    semaphore.signal()
+                    break
+                }
 
-                semaphore.wait()
                 group.enter()
                 self.probe(ip: ip) { device in
                     resultLock.lock()
@@ -106,8 +114,7 @@ final class DeviceScanner {
     }
 
     private func probe(ip: String, completion: @escaping (DiscoveredSensorDevice?) -> Void) {
-        let candidates: [SensorEndpoint] = [.commandPost, .commandPostMsgPack, .commandPostXMsgPack]
-        probeChain(ip: ip, endpoints: candidates, index: 0, completion: completion)
+        probeChain(ip: ip, endpoints: SensorEndpoint.allCases, index: 0, completion: completion)
     }
 
     private func probeChain(
@@ -123,6 +130,13 @@ final class DeviceScanner {
         }
 
         let endpoint = endpoints[index]
+        // 初次和协议回退都必须在锁内确认会话仍有效，再创建任务。
+        lock.lock()
+        guard !cancelled else {
+            lock.unlock()
+            completion(nil)
+            return
+        }
         let task = session.dataTask(with: req) { [weak self] data, response, error in
             guard error == nil, let http = response as? HTTPURLResponse else {
                 completion(nil)
@@ -152,12 +166,13 @@ final class DeviceScanner {
             let device = DiscoveredSensorDevice(
                 ip: ip,
                 name: snap.deviceName ?? "Air Sensor",
-                model: snap.hardwareModel ?? "BRY88AX151K",
-                co2: snap.usableValue(for: .co2).map { Int($0.rounded()) },
-                pm25: snap.usableValue(for: .pm25).map { Int($0.rounded()) }
+                model: snap.hardwareModel ?? "未知型号",
+                co2: snap.usableValue(for: .co2).flatMap { Int(exactly: $0.rounded()) },
+                pm25: snap.usableValue(for: .pm25).flatMap { Int(exactly: $0.rounded()) }
             )
             completion(device)
         }
+        lock.unlock()
         task.resume()
     }
 
@@ -182,7 +197,7 @@ final class DeviceScanner {
             }
 
             let flags = Int32(iface.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard (flags & IFF_UP) != 0, (flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) == 0 else { continue }
 
             let ipU32 = UInt32(bigEndian: addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
                 $0.pointee.sin_addr.s_addr
@@ -192,7 +207,7 @@ final class DeviceScanner {
             })
 
             let selfIP = formatIPv4(ipU32)
-            if selfIP.hasPrefix("127.") || selfIP.hasPrefix("169.254.") { continue }
+            guard isPrivateIPv4(ipU32) else { continue }
             selfIPs.insert(selfIP)
 
             for host in hostRange(ip: ipU32, mask: maskU32) {
@@ -204,10 +219,17 @@ final class DeviceScanner {
         return candidates.sorted { $0.compare($1, options: .numeric) == .orderedAscending }
     }
 
+    // 自动发现仅限私有 IPv4 网段，避免从公网或点对点接口发出探测。
+    static func isPrivateIPv4(_ ip: UInt32) -> Bool {
+        (ip & 0xFF00_0000) == 0x0A00_0000 ||
+        (ip & 0xFFF0_0000) == 0xAC10_0000 ||
+        (ip & 0xFFFF_0000) == 0xC0A8_0000
+    }
+
     static func hostRange(ip: UInt32, mask: UInt32) -> [UInt32] {
         let net = ip & mask
         let bcast = net | (~mask)
-        guard bcast > net + 1 else { return [] }
+        guard bcast - net > 1 else { return [] }
 
         let totalHosts = bcast - net - 1
         let startIP: UInt32

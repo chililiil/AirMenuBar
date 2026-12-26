@@ -2,9 +2,43 @@ import AppKit
 import Foundation
 import UserNotifications
 
+protocol MonitorSensorClient: AnyObject {
+    func fetchStatus(host: String, completion: @escaping (FetchOutcome) -> Void)
+    func cancelInFlight()
+}
+
+extension SensorAPIClient: MonitorSensorClient {}
+
+protocol MonitorNotifications: AnyObject {
+    func authorizationStatus(_ completion: @escaping (UNAuthorizationStatus) -> Void)
+    func requestPermission(_ completion: @escaping (Bool, Error?) -> Void)
+    func submit(_ request: UNNotificationRequest, completion: @escaping (Error?) -> Void)
+}
+
+extension UNUserNotificationCenter: MonitorNotifications {
+    func authorizationStatus(_ completion: @escaping (UNAuthorizationStatus) -> Void) {
+        getNotificationSettings { completion($0.authorizationStatus) }
+    }
+
+    func requestPermission(_ completion: @escaping (Bool, Error?) -> Void) {
+        requestAuthorization(options: [.alert, .sound]) { completion($0, $1) }
+    }
+
+    func submit(_ request: UNNotificationRequest, completion: @escaping (Error?) -> Void) {
+        add(request) { completion($0) }
+    }
+}
+
 final class MonitorController {
-    private let primaryClient = SensorAPIClient()
-    private let secondaryClient = SensorAPIClient()
+    private let primaryClient: MonitorSensorClient
+    private let secondaryClient: MonitorSensorClient
+    private let defaults: UserDefaults
+    private let notifications: MonitorNotifications?
+    private let workspace: NotificationCenter
+    private let now: () -> Date
+    private var pendingFetch: [SensorSlot: UUID] = [:]
+    private var statusRequestID: UUID?
+    private var alertPermissionRequestID: UUID?
 
     let primaryHistory = HistoryRingBuffer(maxDuration: 3600, maxCapacity: 720)
     let secondaryHistory = HistoryRingBuffer(maxDuration: 3600, maxCapacity: 720)
@@ -21,21 +55,42 @@ final class MonitorController {
     // 每个传感器的 CO₂ 通知防刷屏与回落重置状态
     private let alertCooldownSeconds: TimeInterval = 20 * 60
     private let alertResetHysteresis: Double = 100
-    private var lastAlertDates: [SensorSlot: Date] = [:]
-    private var alertArmed: [SensorSlot: Bool] = [.primary: true, .secondary: true]
+    private struct AlertState {
+        var lastSent: Date?
+        var armed = true
+        var checkingPermission: UUID?
+        var sending: UUID?
+    }
+    private var alerts: [SensorSlot: AlertState] = [:]
 
     var onStateChange: (() -> Void)?
-    var onSettingsChange: ((AppSettings) -> Void)?
 
-    init() {
-        self.settings = AppSettings.load()
+    convenience init() {
+        self.init(
+            primaryClient: SensorAPIClient(), secondaryClient: SensorAPIClient(),
+            defaults: .standard,
+            notifications: Bundle.main.bundleURL.pathExtension == "app" ? UNUserNotificationCenter.current() : nil,
+            workspace: NSWorkspace.shared.notificationCenter
+        )
+    }
+
+    init(primaryClient: MonitorSensorClient, secondaryClient: MonitorSensorClient,
+         defaults: UserDefaults, notifications: MonitorNotifications?,
+         workspace: NotificationCenter, now: @escaping () -> Date = Date.init) {
+        self.primaryClient = primaryClient
+        self.secondaryClient = secondaryClient
+        self.defaults = defaults
+        self.notifications = notifications
+        self.workspace = workspace
+        self.now = now
+        self.settings = AppSettings.load(from: defaults)
         setupWorkspaceObservers()
         refreshNotificationStatus()
     }
 
     deinit {
         stopPolling()
-        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        workspace.removeObserver(self)
     }
 
     func state(for slot: SensorSlot) -> AirMonitorState {
@@ -53,7 +108,7 @@ final class MonitorController {
     }
 
     func start() {
-        startPolling(immediate: true)
+        startPolling()
     }
 
     func refreshNow() {
@@ -64,54 +119,63 @@ final class MonitorController {
     func updateSettings(_ newSettings: AppSettings) {
         let primaryHostChanged = newSettings.deviceHost != settings.deviceHost
         let secondaryHostChanged = newSettings.secondaryHost != settings.secondaryHost
-        let dualToggled = newSettings.dualSensorEnabled != settings.dualSensorEnabled
+        let dualToggled = newSettings.isDualActive != settings.isDualActive
         let intervalChanged = newSettings.pollInterval != settings.pollInterval
         let alertToggledOn = !settings.co2AlertEnabled && newSettings.co2AlertEnabled
+        let alertChanged = newSettings.co2AlertEnabled != settings.co2AlertEnabled ||
+            newSettings.co2AlertThreshold != settings.co2AlertThreshold
 
         settings = newSettings
-        settings.save()
+        settings.save(to: defaults)
 
+        if alertChanged {
+            for slot in SensorSlot.allCases {
+                alerts[slot] = AlertState(lastSent: alerts[slot]?.lastSent)
+            }
+        }
         if primaryHostChanged {
             primaryHistory.clear()
             primaryState = .loading
-            alertArmed[.primary] = true
+            alerts[.primary] = nil
         }
         if secondaryHostChanged || dualToggled {
             secondaryHistory.clear()
             secondaryState = .loading
-            alertArmed[.secondary] = true
-            if !settings.isDualActive {
-                secondaryClient.cancelInFlight()
-            }
+            alerts[.secondary] = secondaryHostChanged ? nil : AlertState(lastSent: alerts[.secondary]?.lastSent)
         }
 
         if alertToggledOn {
-            requestNotificationPermission()
+            requestAlertPermission()
         } else {
+            if !settings.co2AlertEnabled { alertPermissionRequestID = nil }
             refreshNotificationStatus()
         }
 
-        onSettingsChange?(settings)
         onStateChange?()
 
-        if primaryHostChanged || secondaryHostChanged || dualToggled || intervalChanged {
-            startPolling(immediate: primaryHostChanged || secondaryHostChanged || dualToggled)
+        if primaryHostChanged || secondaryHostChanged || dualToggled {
+            startPolling()
+        } else if intervalChanged, pollTimer != nil {
+            // 只调整下一次触发时间，避免取消首个请求后整段轮询周期内没有数据。
+            scheduleTimer()
         }
     }
 
-    private func startPolling(immediate: Bool) {
+    private func startPolling() {
         stopPolling()
-        guard !isSleeping else { return }
+        guard !isSleeping, !settings.host(for: .primary).isEmpty else { return }
+        scheduleTimer()
+        fetchAllActive()
+    }
 
-        let timer = Timer(timeInterval: settings.pollInterval, repeats: true) { [weak self] _ in
+    private func scheduleTimer() {
+        pollTimer?.invalidate()
+        let interval = AppSettings.clampPollInterval(settings.pollInterval)
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.fetchAllActive()
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
-
-        if immediate {
-            fetchAllActive()
-        }
     }
 
     private func stopPolling() {
@@ -119,12 +183,13 @@ final class MonitorController {
         pollTimer = nil
         wakeWorkItem?.cancel()
         wakeWorkItem = nil
+        pendingFetch.removeAll()
         primaryClient.cancelInFlight()
         secondaryClient.cancelInFlight()
     }
 
     private func fetchAllActive() {
-        guard !isSleeping else { return }
+        guard !isSleeping, !settings.host(for: .primary).isEmpty else { return }
         fetch(slot: .primary)
         if settings.isDualActive {
             fetch(slot: .secondary)
@@ -132,38 +197,43 @@ final class MonitorController {
     }
 
     private func fetch(slot: SensorSlot) {
-        guard !isSleeping else { return }
+        guard !isSleeping, pendingFetch[slot] == nil else { return }
         let targetHost = settings.host(for: slot)
         guard !targetHost.isEmpty else { return }
 
         let client = (slot == .primary) ? primaryClient : secondaryClient
-        let previousSnapshot = state(for: slot).latestSnapshot
+        // 取消网络任务不能撤销已经排入主队列的回调，且地址可能 A → B → A。
+        let requestID = UUID()
+        pendingFetch[slot] = requestID
 
         client.fetchStatus(host: targetHost) { [weak self] outcome in
             DispatchQueue.main.async {
-                guard let self = self, !self.isSleeping else { return }
+                guard let self = self, self.pendingFetch[slot] == requestID else { return }
+                self.pendingFetch[slot] = nil
+                guard !self.isSleeping, self.settings.host(for: slot) == targetHost else { return }
                 if slot == .secondary && !self.settings.isDualActive { return }
 
-                let now = Date()
+                let now = self.now()
                 let newState: AirMonitorState
 
                 switch outcome {
                 case .snapshot(let snapshot):
+                    guard snapshot.deviceHost == targetHost else { return }
                     self.history(for: slot).append(from: snapshot)
                     newState = .connected(snapshot)
-                    self.evaluateCO2Alert(slot: slot, snapshot: snapshot)
                 case .unmatched(let endpoint, let rawJSON):
                     newState = .unmatched(endpoint: endpoint, rawJSON: rawJSON, timestamp: now)
                 case .authRequired(let statusCode, let endpoint):
                     newState = .authRequired(statusCode: statusCode, endpoint: endpoint, timestamp: now)
                 case .failure(let reason):
-                    newState = .offline(reason: reason, lastSnapshot: previousSnapshot, timestamp: now)
+                    newState = .offline(reason: reason, lastSnapshot: self.state(for: slot).latestSnapshot, timestamp: now)
                 }
 
                 switch slot {
                 case .primary: self.primaryState = newState
                 case .secondary: self.secondaryState = newState
                 }
+                self.evaluateCO2Alert(slot: slot)
                 self.onStateChange?()
             }
         }
@@ -172,14 +242,13 @@ final class MonitorController {
     // MARK: - Sleep / Wake
 
     private func setupWorkspaceObservers() {
-        let wsCenter = NSWorkspace.shared.notificationCenter
-        wsCenter.addObserver(
+        workspace.addObserver(
             self,
             selector: #selector(handleWillSleep),
             name: NSWorkspace.willSleepNotification,
             object: nil
         )
-        wsCenter.addObserver(
+        workspace.addObserver(
             self,
             selector: #selector(handleDidWake),
             name: NSWorkspace.didWakeNotification,
@@ -190,6 +259,9 @@ final class MonitorController {
     @objc private func handleWillSleep() {
         isSleeping = true
         stopPolling()
+        for slot in SensorSlot.allCases {
+            alerts[slot]?.checkingPermission = nil
+        }
     }
 
     @objc private func handleDidWake() {
@@ -197,7 +269,7 @@ final class MonitorController {
         wakeWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, !self.isSleeping else { return }
-            self.startPolling(immediate: true)
+            self.startPolling()
         }
         wakeWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
@@ -206,16 +278,18 @@ final class MonitorController {
     // MARK: - Opt-in CO₂ Notifications
 
     func refreshNotificationStatus(completion: ((String) -> Void)? = nil) {
-        guard Bundle.main.bundleURL.pathExtension == "app" else {
+        guard let notifications else {
             notificationStatusText = "当前非 .app 环境，系统通知不可用"
             completion?(notificationStatusText)
             return
         }
 
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+        let id = UUID()
+        statusRequestID = id
+        notifications.authorizationStatus { [weak self] status in
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                switch settings.authorizationStatus {
+                guard let self, self.statusRequestID == id else { return }
+                switch status {
                 case .authorized, .provisional:
                     self.notificationStatusText = "通知权限已授权"
                 case .denied:
@@ -230,99 +304,144 @@ final class MonitorController {
         }
     }
 
-    func requestNotificationPermission(completion: ((Bool, String) -> Void)? = nil) {
-        guard Bundle.main.bundleURL.pathExtension == "app" else {
+    private func requestNotificationPermission(completion: @escaping (Bool, String) -> Void) {
+        guard let notifications else {
             notificationStatusText = "非 .app 包环境，已安全降级"
-            completion?(false, notificationStatusText)
+            completion(false, notificationStatusText)
             return
         }
 
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
+        let id = UUID()
+        statusRequestID = id
+        notifications.requestPermission { [weak self] granted, error in
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                if let error = error {
-                    self.notificationStatusText = "通知不可用（\(error.localizedDescription)）"
-                    completion?(false, self.notificationStatusText)
-                    return
+                guard let self else { return }
+                let message: String
+                if let error {
+                    message = "通知不可用（\(error.localizedDescription)）"
+                } else {
+                    message = granted ? "通知权限已授权" : "未获得通知权限（已安全降级）"
                 }
-                self.notificationStatusText = granted ? "通知权限已授权" : "未获得通知权限（已安全降级）"
-                completion?(granted, self.notificationStatusText)
+                if self.statusRequestID == id {
+                    self.notificationStatusText = message
+                }
+                completion(granted && error == nil, message)
+            }
+        }
+    }
+
+    private func requestAlertPermission() {
+        let id = UUID()
+        alertPermissionRequestID = id
+        requestNotificationPermission { [weak self] granted, _ in
+            guard let self, self.alertPermissionRequestID == id else { return }
+            self.alertPermissionRequestID = nil
+            // 首次授权期间收到的超标读数应在授权后立即复核，无需等到下一轮轮询。
+            for slot in SensorSlot.allCases where self.alerts[slot]?.checkingPermission == id {
+                self.alerts[slot]?.checkingPermission = nil
+                if granted { self.evaluateCO2Alert(slot: slot) }
             }
         }
     }
 
     func sendTestNotification(completion: @escaping (String) -> Void) {
-        requestNotificationPermission { granted, statusMsg in
-            guard granted else {
+        requestNotificationPermission { [weak self] granted, statusMsg in
+            guard granted, let notifications = self?.notifications else {
                 completion(statusMsg)
                 return
             }
             let content = UNMutableNotificationContent()
-            content.title = "AirMenuBar 测试通知"
+            content.title = "\(AppIdentity.displayName) 测试通知"
             content.body = "系统通知可用。当 CO₂ 超过阈值时将按冷却机制提醒。"
             content.sound = .default
 
             let req = UNNotificationRequest(identifier: "airmenubar.test.\(UUID().uuidString)", content: content, trigger: nil)
-            UNUserNotificationCenter.current().add(req) { error in
+            notifications.submit(req) { error in
                 DispatchQueue.main.async {
-                    if let error = error {
-                        completion("发送失败（ad-hoc 签名可能受限）：\(error.localizedDescription)")
+                    if let error {
+                        completion("发送失败：\(error.localizedDescription)")
                     } else {
-                        completion("测试通知已投递")
+                        completion("测试通知已提交，实际显示取决于系统通知设置")
                     }
                 }
             }
         }
     }
 
-    private func evaluateCO2Alert(slot: SensorSlot, snapshot: AirQualitySnapshot) {
-        guard settings.co2AlertEnabled, let co2 = snapshot.usableValue(for: .co2) else {
+    private func currentCO2(for slot: SensorSlot) -> Double? {
+        guard !isSleeping, settings.co2AlertEnabled,
+              slot == .primary || settings.isDualActive else { return nil }
+        return state(for: slot).liveSnapshot?.usableValue(for: .co2)
+    }
+
+    private func evaluateCO2Alert(slot: SensorSlot) {
+        guard let notifications, let co2 = currentCO2(for: slot) else {
+            alerts[slot]?.checkingPermission = nil
             return
         }
 
         let threshold = Double(settings.co2AlertThreshold)
-        if co2 < max(400, threshold - alertResetHysteresis) {
-            alertArmed[slot] = true
+        var alert = alerts[slot, default: AlertState()]
+        if co2 < threshold {
+            alert.checkingPermission = nil
+            if co2 <= threshold - alertResetHysteresis { alert.armed = true }
+            alerts[slot] = alert
             return
         }
 
-        guard co2 >= threshold, alertArmed[slot] ?? true else { return }
+        guard alert.armed, alert.checkingPermission == nil, alert.sending == nil else { return }
+        if let last = alert.lastSent, now().timeIntervalSince(last) < alertCooldownSeconds { return }
 
-        if let last = lastAlertDates[slot], Date().timeIntervalSince(last) < alertCooldownSeconds {
+        if let alertPermissionRequestID {
+            alert.checkingPermission = alertPermissionRequestID
+            alerts[slot] = alert
             return
         }
 
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
-
-        let sensorPrefix = settings.isDualActive ? "[\(settings.label(for: slot))] " : ""
-
-        UNUserNotificationCenter.current().getNotificationSettings { [weak self] notifSettings in
-            guard let self = self else { return }
-            guard notifSettings.authorizationStatus == .authorized || notifSettings.authorizationStatus == .provisional else {
-                DispatchQueue.main.async {
+        let id = UUID()
+        alert.checkingPermission = id
+        alerts[slot] = alert
+        notifications.authorizationStatus { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self, self.alerts[slot]?.checkingPermission == id else { return }
+                self.alerts[slot]?.checkingPermission = nil
+                // 授权回调发生时读数和设置都可能已变化，只使用最新在线值。
+                guard let latest = self.currentCO2(for: slot), latest >= threshold,
+                      let ppm = Int(exactly: latest.rounded()) else { return }
+                guard status == .authorized || status == .provisional else {
                     self.notificationStatusText = "未获通知权限，已跳过推送"
+                    return
                 }
-                return
+                self.submitCO2Alert(slot: slot, ppm: ppm, id: id)
             }
+        }
+    }
 
-            let content = UNMutableNotificationContent()
-            content.title = "\(sensorPrefix)CO₂ 浓度偏高"
-            content.body = "当前 CO₂ 为 \(Int(co2.rounded())) ppm（已达阈值 \(Int(threshold)) ppm），建议开窗通风。"
-            content.sound = .default
+    private func submitCO2Alert(slot: SensorSlot, ppm: Int, id: UUID) {
+        guard let notifications else { return }
+        let sensorPrefix = settings.isDualActive ? "[\(settings.label(for: slot))] " : ""
+        let content = UNMutableNotificationContent()
+        content.title = "\(sensorPrefix)CO₂ 浓度偏高"
+        content.body = "当前 CO₂ 为 \(ppm) ppm（已达阈值 \(settings.co2AlertThreshold) ppm），建议开窗通风。"
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "airmenubar.co2.alert.\(slot.rawValue)",
+            content: content,
+            trigger: nil
+        )
 
-            let request = UNNotificationRequest(
-                identifier: "airmenubar.co2.alert.\(slot.rawValue)",
-                content: content,
-                trigger: nil
-            )
-            UNUserNotificationCenter.current().add(request) { error in
-                DispatchQueue.main.async {
-                    if let error = error {
-                        self.notificationStatusText = "通知推送失败：\(error.localizedDescription)"
-                    } else {
-                        self.lastAlertDates[slot] = Date()
-                        self.alertArmed[slot] = false
-                    }
+        // 提交时即锁定，期间若已回落，成功回调不能覆盖新的重置状态。
+        alerts[slot]?.sending = id
+        alerts[slot]?.armed = false
+        notifications.submit(request) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, self.alerts[slot]?.sending == id else { return }
+                self.alerts[slot]?.sending = nil
+                if let error {
+                    self.alerts[slot]?.armed = true
+                    self.notificationStatusText = "通知推送失败：\(error.localizedDescription)"
+                } else {
+                    self.alerts[slot]?.lastSent = self.now()
                 }
             }
         }

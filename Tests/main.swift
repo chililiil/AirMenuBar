@@ -1,0 +1,29 @@
+import Foundation
+
+setbuf(stdout, nil)
+
+private var checks = 0
+private var failures = 0
+func check(_ condition: Bool, _ message: String, file: StaticString = #fileID, line: UInt = #line) {
+    checks += 1
+    if !condition {
+        failures += 1
+        print("FAIL \(file):\(line) \(message)")
+    }
+}
+
+private func run(_ title: String, _ suite: () -> Void) {
+    let start = checks
+    let previous = failures
+    suite()
+    print("\(title)  \(checks - start) 项，\(failures - previous) 项失败")
+}
+
+run("JSON / MessagePack", testParser)
+run("设置与扫描填充", testSettings)
+run("监控和通知", testMonitor)
+run("地址与趋势", testModels)
+run("菜单栏", testStatus)
+run("网络会话（内存模拟）", testNetwork)
+print("合计 \(checks) 项，\(failures) 项失败")
+if failures > 0 { exit(1) }

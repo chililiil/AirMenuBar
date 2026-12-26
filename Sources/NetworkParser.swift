@@ -44,7 +44,8 @@ enum MessagePackCodec {
     static func decode(_ data: Data) -> Any? {
         var offset = 0
         let bytes = [UInt8](data)
-        guard let value = readValue(bytes, offset: &offset, depth: 0) else {
+        // 每次 HTTP 响应应恰好包含一个完整的 MessagePack 对象。
+        guard let value = readValue(bytes, offset: &offset, depth: 0), offset == bytes.count else {
             return nil
         }
         return value
@@ -207,7 +208,7 @@ enum MessagePackCodec {
         guard count >= 0, offset + count <= bytes.count else { return nil }
         let slice = bytes[offset..<(offset + count)]
         offset += count
-        return String(decoding: slice, as: UTF8.self)
+        return String(bytes: slice, encoding: .utf8)
     }
 
     private static func readBinaryAsBase64(_ bytes: [UInt8], offset: inout Int, count: Int) -> String? {
@@ -295,17 +296,19 @@ enum SensorParser {
         }
 
         // 兼容 POST /api/v1/command（外层带 data）和 GET /api/v1/status（无 data 包裹）
-        let payload: [String: Any]
-        if let dataObj = root["data"] as? [String: Any] {
-            payload = dataObj
-        } else {
-            payload = root
+        let isCommandResponse = root["data"] != nil || endpoint.hasPrefix("POST ")
+        if isCommandResponse, let code = root["code"], !isSuccessCode(code) {
+            return .unmatched(rawJSON: rawText)
         }
-
+        let payload = (root["data"] as? [String: Any]) ?? root
         let sensorsDict = (payload["sensors"] as? [String: Any]) ?? payload
+        let formaldehydePresent = parseBool(payload["formaldehyde_present"])
         var parsedReadings: [MetricKey: SensorReading] = [:]
 
         for (metricKey, aliases) in keyAliases {
+            if metricKey == .formaldehyde, payload["formaldehyde_present"] != nil, formaldehydePresent != true {
+                continue
+            }
             guard let rawField = findFirstValue(in: sensorsDict, keys: aliases) else {
                 continue
             }
@@ -331,11 +334,20 @@ enum SensorParser {
             firmwareVersion: payload["version"] as? String,
             rssi: parseInt(payload["rssi"]),
             co2WarmupRemaining: parseInt(payload["co2_warmup_seconds_remaining"]),
-            formaldehydePresent: parseBool(payload["formaldehyde_present"]),
+            formaldehydePresent: formaldehydePresent,
             readings: parsedReadings,
             rawJSON: rawText
         )
         return .matched(snapshot)
+    }
+
+    private static func isSuccessCode(_ code: Any) -> Bool {
+        if let text = code as? String {
+            let status = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["ok", "success", "0", "200"].contains(status)
+        }
+        guard let number = parseDouble(code) else { return false }
+        return number == 0 || number == 200
     }
 
     private static func findFirstValue(in dict: [String: Any], keys: [String]) -> Any? {
@@ -349,19 +361,27 @@ enum SensorParser {
 
     private static func parseSensorField(key: MetricKey, raw: Any) -> SensorReading? {
         if let dict = raw as? [String: Any] {
-            let valid = parseBool(dict["valid"]) ?? true
-            let received = parseBool(dict["received"]) ?? true
+            // 旧版核心指标可缺少标志。甲醛必须明确有效，畸形标志不能按缺省值放行。
+            let valid = dict["valid"].map { parseBool($0) == true } ?? (key != .formaldehyde)
+            let received = dict["received"].map { parseBool($0) == true } ?? true
             let unit = (dict["unit"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? key.defaultUnit
-            let ageMs = parseInt(dict["age_ms"])
-            let numericValue = parseDouble(dict["value"])
+            let age = parseDouble(dict["age_ms"])
+            // 仅按设备给出的最大允许时长判断读数是否过期。
+            let expired: Bool
+            if let age, let maxAge = parseDouble(dict["max_age_ms"]) {
+                expired = age > maxAge
+            } else {
+                expired = false
+            }
+            let numericValue = parseReadingValue(dict["value"])
 
             return SensorReading(
                 key: key,
                 value: numericValue,
-                valid: valid,
+                valid: valid && !expired,
                 received: received,
                 unit: unit,
-                ageMs: ageMs
+                ageMs: age.flatMap { Int(exactly: $0.rounded()) }
             )
         }
 
@@ -376,7 +396,7 @@ enum SensorParser {
             )
         }
 
-        if let numericValue = parseDouble(raw) {
+        if key != .formaldehyde, let numericValue = parseReadingValue(raw) {
             return SensorReading(
                 key: key,
                 value: numericValue,
@@ -390,9 +410,14 @@ enum SensorParser {
         return nil
     }
 
+    private static func parseReadingValue(_ raw: Any?) -> Double? {
+        guard let value = parseDouble(raw), SensorReading.isRepresentable(value) else { return nil }
+        return value
+    }
+
     private static func parseDouble(_ raw: Any?) -> Double? {
         guard let raw = raw, !(raw is NSNull) else { return nil }
-        if raw is Bool { return nil }
+        // JSON 的 NSNumber(0/1) 也能桥接为 Bool，需按 CF 类型区分布尔值和数值。
         if let number = raw as? NSNumber {
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
                 return nil
@@ -410,16 +435,23 @@ enum SensorParser {
 
     private static func parseInt(_ raw: Any?) -> Int? {
         guard let d = parseDouble(raw) else { return nil }
-        return Int(d.rounded())
+        return Int(exactly: d.rounded())
     }
 
     private static func parseBool(_ raw: Any?) -> Bool? {
-        guard let raw = raw, !(raw is NSNull) else { return nil }
-        if let boolVal = raw as? Bool {
-            return boolVal
+        if let number = raw as? NSNumber {
+            switch number.doubleValue {
+            case 0: return false
+            case 1: return true
+            default: return nil
+            }
         }
-        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-            return number.boolValue
+        if let text = raw as? String {
+            switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "false", "0": return false
+            case "true", "1": return true
+            default: return nil
+            }
         }
         return nil
     }
@@ -432,6 +464,7 @@ enum SensorEndpoint: String, CaseIterable {
     case statusGet = "GET /api/v1/status"
 
     func buildRequest(host: String) -> URLRequest? {
+        guard let host = AppSettings.validatedHost(host) else { return nil }
         switch self {
         case .commandPost:
             guard let url = URL(string: "http://\(host)/api/v1/command") else { return nil }
@@ -479,9 +512,14 @@ final class SensorAPIClient {
     private var currentTask: URLSessionDataTask?
     private var preferredEndpointByHost: [String: SensorEndpoint] = [:]
     private let lock = NSLock()
-    private var isFetchingFlag = false
+    // 同一客户端可能在旧响应的回退链执行时已被分配给另一台设备。
+    private var activeFetch: UUID?
 
-    init() {
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+            return
+        }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 3.0
         config.timeoutIntervalForResource = 5.0
@@ -494,25 +532,26 @@ final class SensorAPIClient {
 
     func cancelInFlight() {
         lock.lock()
-        currentTask?.cancel()
+        let task = currentTask
         currentTask = nil
-        isFetchingFlag = false
+        activeFetch = nil
         lock.unlock()
+        task?.cancel()
     }
 
     func fetchStatus(host: String, completion: @escaping (FetchOutcome) -> Void) {
-        let cleanedHost = AppSettings.cleanOptionalHost(host)
-        guard !cleanedHost.isEmpty else {
-            completion(.failure(reason: "未配置设备 IP"))
+        guard let cleanedHost = AppSettings.validatedHost(host) else {
+            completion(.failure(reason: "未配置有效的设备地址"))
             return
         }
 
         lock.lock()
-        if isFetchingFlag {
+        if activeFetch != nil {
             lock.unlock()
             return
         }
-        isFetchingFlag = true
+        let fetchID = UUID()
+        activeFetch = fetchID
         let all = SensorEndpoint.allCases
         let ordered: [SensorEndpoint]
         if let preferred = preferredEndpointByHost[cleanedHost] {
@@ -522,35 +561,41 @@ final class SensorAPIClient {
         }
         lock.unlock()
 
-        executeChain(endpoints: ordered, index: 0, host: cleanedHost, completion: completion)
+        executeChain(fetchID: fetchID, endpoints: ordered, index: 0, host: cleanedHost, completion: completion)
     }
 
     private func executeChain(
+        fetchID: UUID,
         endpoints: [SensorEndpoint],
         index: Int,
         host: String,
         completion: @escaping (FetchOutcome) -> Void
     ) {
         let endpoint = endpoints[index]
-        execute(endpoint: endpoint, host: host) { [weak self] outcome, shouldFallback in
+        execute(fetchID: fetchID, endpoint: endpoint, host: host) { [weak self] outcome, shouldFallback in
             guard let self = self else { return }
             if shouldFallback && index + 1 < endpoints.count {
-                self.executeChain(endpoints: endpoints, index: index + 1, host: host, completion: completion)
+                self.executeChain(fetchID: fetchID, endpoints: endpoints, index: index + 1, host: host, completion: completion)
             } else {
-                self.finishFetch(host: host, endpoint: endpoint, outcome: outcome, completion: completion)
+                self.finishFetch(fetchID: fetchID, host: host, endpoint: endpoint, outcome: outcome, completion: completion)
             }
         }
     }
 
     private func finishFetch(
+        fetchID: UUID,
         host: String,
         endpoint: SensorEndpoint,
         outcome: FetchOutcome,
         completion: @escaping (FetchOutcome) -> Void
     ) {
         lock.lock()
+        guard activeFetch == fetchID else {
+            lock.unlock()
+            return
+        }
         currentTask = nil
-        isFetchingFlag = false
+        activeFetch = nil
         if case .snapshot = outcome {
             preferredEndpointByHost[host] = endpoint
         }
@@ -559,6 +604,7 @@ final class SensorAPIClient {
     }
 
     private func execute(
+        fetchID: UUID,
         endpoint: SensorEndpoint,
         host: String,
         completion: @escaping (FetchOutcome, Bool) -> Void
@@ -568,11 +614,13 @@ final class SensorAPIClient {
             return
         }
 
+        lock.lock()
+        guard activeFetch == fetchID else {
+            lock.unlock()
+            return
+        }
         let task = session.dataTask(with: request) { data, response, error in
             if let error = error as NSError? {
-                if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
-                    return
-                }
                 let reason: String
                 switch error.code {
                 case NSURLErrorTimedOut:
@@ -619,7 +667,6 @@ final class SensorAPIClient {
             }
         }
 
-        lock.lock()
         currentTask = task
         lock.unlock()
         task.resume()

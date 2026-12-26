@@ -62,29 +62,9 @@ final class TrendChartView: NSView {
             return
         }
 
-        let values = allPoints.map { $0.1 }
-        var minVal = values.min() ?? 0
-        var maxVal = values.max() ?? 1
-
-        let minSpan: Double
-        switch metric {
-        case .co2: minSpan = 100
-        case .pm25, .pm10: minSpan = 10
-        case .tvoc: minSpan = 50
-        case .temperature, .humidity: minSpan = 2
-        case .formaldehyde: minSpan = 0.02
-        }
-
-        if (maxVal - minVal) < minSpan {
-            let mid = (maxVal + minVal) / 2.0
-            minVal = max(0, mid - minSpan / 2.0)
-            maxVal = minVal + minSpan
-        } else {
-            let pad = (maxVal - minVal) * 0.12
-            minVal = max(0, minVal - pad)
-            maxVal += pad
-        }
-
+        let range = TrendScale.range(metric: metric, values: allPoints.map { $0.1 })
+        let minVal = range.lowerBound
+        let maxVal = range.upperBound
         let span = max(0.0001, maxVal - minVal)
 
         let gridAttrs: [NSAttributedString.Key: Any] = [
@@ -129,7 +109,7 @@ final class TrendChartView: NSView {
         let allTimes = allPoints.map { $0.0.timeIntervalSince1970 }
         let firstTime = allTimes.min() ?? 0
         let lastTime = allTimes.max() ?? firstTime
-        let timeSpan = max(1.0, lastTime - firstTime)
+        let timeSpan = lastTime > firstTime ? lastTime - firstTime : 1
 
         let primaryColor = primaryStrokeColor(for: metric, latestValue: primaryPoints.last?.1 ?? 0)
         let secondaryColor = NSColor.systemPurple
@@ -154,23 +134,22 @@ final class TrendChartView: NSView {
             drawLegend(ctx: ctx, in: bounds, primaryText: pLabel, primaryColor: primaryColor, secondaryText: sLabel, secondaryColor: secondaryColor)
         }
 
-        let startLabel: String
-        if allPoints.count <= 1 || lastTime <= firstTime {
-            startLabel = "首条样本"
-        } else {
-            let mins = Int((lastTime - firstTime) / 60.0)
-            if mins >= 1 {
-                startLabel = "-\(mins)分钟"
-            } else {
-                startLabel = "-\(Int(lastTime - firstTime))秒"
-            }
+        // 横轴是首末样本的实际时间，离线和缺测时不能把末次采样写成“现在”。
+        if lastTime - firstTime >= 1 {
+            let start = Self.timeFormatter.string(from: Date(timeIntervalSince1970: firstTime)) as NSString
+            start.draw(at: NSPoint(x: plotRect.minX, y: 4), withAttributes: gridAttrs)
         }
-        (startLabel as NSString).draw(at: NSPoint(x: plotRect.minX, y: 4), withAttributes: gridAttrs)
-
-        let nowStr = "现在" as NSString
-        let nowSize = nowStr.size(withAttributes: gridAttrs)
-        nowStr.draw(at: NSPoint(x: plotRect.maxX - nowSize.width, y: 4), withAttributes: gridAttrs)
+        let last = Self.timeFormatter.string(from: Date(timeIntervalSince1970: lastTime))
+        let end = "末次 \(last)" as NSString
+        let endSize = end.size(withAttributes: gridAttrs)
+        end.draw(at: NSPoint(x: plotRect.maxX - endSize.width, y: 4), withAttributes: gridAttrs)
     }
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 
     private func drawSeries(
         ctx: CGContext,
@@ -297,11 +276,11 @@ final class TrendChartView: NSView {
     private func formatAxisValue(_ value: Double) -> String {
         switch metric {
         case .co2, .pm25, .pm10, .tvoc:
-            return String(Int(value.rounded()))
+            return Int(exactly: value.rounded()).map(String.init) ?? "--"
         case .temperature, .humidity:
             return String(format: "%.1f", value)
         case .formaldehyde:
-            return String(format: "%.2f", value)
+            return String(format: "%.3f", value)
         }
     }
 
@@ -326,5 +305,33 @@ final class TrendChartView: NSView {
             if latestValue >= 0.1 { return .systemRed }
             return .systemPink
         }
+    }
+}
+
+enum TrendScale {
+    static func range(metric: MetricKey, values: [Double]) -> ClosedRange<Double> {
+        var minVal = values.min() ?? 0
+        var maxVal = values.max() ?? 1
+
+        let lowerBound = metric == .temperature || minVal < 0 ? -Double.infinity : 0
+        let minSpan: Double
+        switch metric {
+        case .co2: minSpan = 100
+        case .pm25, .pm10: minSpan = 10
+        case .tvoc: minSpan = 50
+        case .temperature, .humidity: minSpan = 2
+        case .formaldehyde: minSpan = 0.02
+        }
+
+        if (maxVal - minVal) < minSpan {
+            let mid = (maxVal + minVal) / 2.0
+            minVal = max(lowerBound, mid - minSpan / 2.0)
+            maxVal = minVal + minSpan
+        } else {
+            let pad = (maxVal - minVal) * 0.12
+            minVal = max(lowerBound, minVal - pad)
+            maxVal += pad
+        }
+        return minVal...maxVal
     }
 }

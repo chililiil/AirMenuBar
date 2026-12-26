@@ -1,15 +1,16 @@
 import AppKit
+import UserNotifications
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let controller = MonitorController()
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var popoverVC: PopoverViewController!
     private var settingsWindowController: SettingsWindowController?
-    private var globalClickMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        UNUserNotificationCenter.current().delegate = self
         setupMainMenuWithEditShortcuts()
         setupStatusItem()
         setupPopover()
@@ -17,19 +18,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onStateChange = { [weak self] in
             self?.refreshUI()
         }
-        controller.onSettingsChange = { [weak self] _ in
-            self?.refreshUI()
-        }
 
         refreshUI()
         controller.start()
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        if let monitor = globalClickMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalClickMonitor = nil
-        }
+    // 设置窗口处于前台时也展示用户主动请求的通知。
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 
     private func refreshUI() {
@@ -43,7 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "退出 AirMenuBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出 \(AppIdentity.displayName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -95,6 +94,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if isRightClick {
             closePopover()
             showStatusContextMenu()
+        } else if controller.settings.deviceHost.isEmpty {
+            openSettingsWindow()
         } else {
             if popover.isShown {
                 closePopover()
@@ -109,7 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(handleContextRefresh), keyEquivalent: "r")
         refreshItem.target = self
-        menu.addItem(refreshItem)
+        if !controller.settings.deviceHost.isEmpty { menu.addItem(refreshItem) }
 
         let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(handleContextSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -117,7 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let quitItem = NSMenuItem(title: "退出 AirMenuBar", action: #selector(handleContextQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 \(AppIdentity.displayName)", action: #selector(handleContextQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -142,23 +143,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button else { return }
         popoverVC.renderAll()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        NSApp.activate(ignoringOtherApps: true)
-
-        if globalClickMonitor == nil {
-            globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                if self?.popover.isShown == true {
-                    self?.closePopover()
-                }
-            }
-        }
+        NSApp.activate()
     }
 
     private func closePopover() {
         popover.performClose(nil)
-        if let monitor = globalClickMonitor {
-            NSEvent.removeMonitor(monitor)
-            globalClickMonitor = nil
-        }
     }
 
     private func openSettingsWindow() {
@@ -174,158 +163,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button else { return }
 
         let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize - 0.5, weight: .medium)
-        let defaultAttrs: [NSAttributedString.Key: Any] = [.font: font]
-        let settings = controller.settings
-
-        if settings.isDualActive && settings.dualStatusBarMode != .primaryOnly {
-            renderDualStatusBar(button: button, defaultAttrs: defaultAttrs, mode: settings.dualStatusBarMode)
-            return
-        }
-
-        renderSingleStatusBar(button: button, state: controller.primaryState, defaultAttrs: defaultAttrs)
-    }
-
-    private func renderSingleStatusBar(
-        button: NSStatusBarButton,
-        state: AirMonitorState,
-        defaultAttrs: [NSAttributedString.Key: Any]
-    ) {
-        switch state {
-        case .loading, .offline, .authRequired:
-            button.attributedTitle = NSAttributedString(string: "Air: --", attributes: defaultAttrs)
-            button.toolTip = tooltipText()
-
-        case .unmatched:
-            button.attributedTitle = NSAttributedString(string: "Air: ?", attributes: defaultAttrs)
-            button.toolTip = "响应可解析但未匹配到传感器字段"
-
-        case .connected(let snap):
-            let selectedKeys = controller.settings.statusBarMetrics
-            let result = NSMutableAttributedString()
-            var addedCount = 0
-
-            for key in selectedKeys {
-                guard let val = snap.usableValue(for: key) else { continue }
-                if addedCount > 0 {
-                    result.append(NSAttributedString(string: " · ", attributes: defaultAttrs))
-                }
-                result.append(styledMetricPiece(key: key, text: key.formatForStatusBar(val), value: val, defaultAttrs: defaultAttrs))
-                addedCount += 1
-            }
-
-            if addedCount == 0 {
-                button.attributedTitle = NSAttributedString(string: "Air: --", attributes: defaultAttrs)
-            } else {
-                button.attributedTitle = result
-            }
-            button.toolTip = tooltipText()
-        }
-    }
-
-    private func renderDualStatusBar(
-        button: NSStatusBarButton,
-        defaultAttrs: [NSAttributedString.Key: Any],
-        mode: DualStatusBarMode
-    ) {
-        let pSnap: AirQualitySnapshot? = {
-            if case .connected(let snap) = controller.primaryState { return snap }
-            return nil
-        }()
-        let sSnap: AirQualitySnapshot? = {
-            if case .connected(let snap) = controller.secondaryState { return snap }
-            return nil
-        }()
-
-        guard pSnap != nil || sSnap != nil else {
-            if case .unmatched = controller.primaryState {
-                button.attributedTitle = NSAttributedString(string: "Air: ?", attributes: defaultAttrs)
-            } else {
-                button.attributedTitle = NSAttributedString(string: "Air: --", attributes: defaultAttrs)
-            }
-            button.toolTip = tooltipText()
-            return
-        }
-
-        let selectedKeys = controller.settings.statusBarMetrics
-        let result = NSMutableAttributedString()
-        var addedCount = 0
-
-        if mode == .average {
-            result.append(NSAttributedString(string: "均 ", attributes: defaultAttrs))
-            for key in selectedKeys {
-                let v1 = pSnap?.usableValue(for: key)
-                let v2 = sSnap?.usableValue(for: key)
-                let avg: Double?
-                if let a = v1, let b = v2 {
-                    avg = (a + b) / 2.0
-                } else {
-                    avg = v1 ?? v2
-                }
-                guard let val = avg else { continue }
-                if addedCount > 0 {
-                    result.append(NSAttributedString(string: " · ", attributes: defaultAttrs))
-                }
-                result.append(styledMetricPiece(key: key, text: key.formatForStatusBar(val), value: val, defaultAttrs: defaultAttrs))
-                addedCount += 1
-            }
-        } else {
-            // 双机并列：如 CO₂ 642/815 · PM 12/15，各自独立着色
-            for key in selectedKeys {
-                let v1 = pSnap?.usableValue(for: key)
-                let v2 = sSnap?.usableValue(for: key)
-                guard v1 != nil || v2 != nil else { continue }
-
-                if addedCount > 0 {
-                    result.append(NSAttributedString(string: " · ", attributes: defaultAttrs))
-                }
-                if !key.dualBarPrefix.isEmpty {
-                    result.append(NSAttributedString(string: key.dualBarPrefix, attributes: defaultAttrs))
-                }
-                if let a = v1 {
-                    result.append(styledMetricPiece(key: key, text: key.formatCompactNumber(a), value: a, defaultAttrs: defaultAttrs))
-                } else {
-                    result.append(NSAttributedString(string: "--", attributes: defaultAttrs))
-                }
-                result.append(NSAttributedString(string: "/", attributes: defaultAttrs))
-                if let b = v2 {
-                    result.append(styledMetricPiece(key: key, text: key.formatCompactNumber(b), value: b, defaultAttrs: defaultAttrs))
-                } else {
-                    result.append(NSAttributedString(string: "--", attributes: defaultAttrs))
-                }
-                if !key.dualBarSuffix.isEmpty {
-                    result.append(NSAttributedString(string: key.dualBarSuffix, attributes: defaultAttrs))
-                }
-                addedCount += 1
-            }
-        }
-
-        if addedCount == 0 {
-            button.attributedTitle = NSAttributedString(string: "Air: --", attributes: defaultAttrs)
-        } else {
-            button.attributedTitle = result
-        }
-        button.toolTip = tooltipText()
-    }
-
-    private func styledMetricPiece(
-        key: MetricKey,
-        text: String,
-        value: Double,
-        defaultAttrs: [NSAttributedString.Key: Any]
-    ) -> NSAttributedString {
-        var attrs = defaultAttrs
-        if key == .co2 {
-            if value >= 1500 {
-                attrs[.foregroundColor] = NSColor.systemRed
-            } else if value >= 1000 {
-                attrs[.foregroundColor] = NSColor.systemOrange
-            }
-        }
-        return NSAttributedString(string: text, attributes: attrs)
+        button.attributedTitle = StatusBarDisplay.title(
+            settings: controller.settings, primary: controller.primaryState, secondary: controller.secondaryState,
+            attributes: [.font: font]
+        )
+        button.toolTip = "\(AppIdentity.displayName)\n\(tooltipText())"
     }
 
     private func tooltipText() -> String {
         let s = controller.settings
+        if s.deviceHost.isEmpty { return "点击设置检测仪地址" }
         func describe(_ slot: SensorSlot) -> String {
             let prefix = s.isDualActive ? "[\(s.label(for: slot))] " : ""
             switch controller.state(for: slot) {
@@ -333,15 +180,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return "\(prefix)正在连接 \(s.host(for: slot))"
             case .connected(let snap):
                 var parts: [String] = []
-                for key in MetricKey.primarySix {
+                for key in MetricKey.allCases {
                     if let val = snap.usableValue(for: key) {
                         parts.append("\(key.displayName) \(key.formatValue(val))\(key.defaultUnit)")
                     }
                 }
-                if let hcho = snap.usableValue(for: .formaldehyde) {
-                    parts.append("甲醛 \(MetricKey.formaldehyde.formatValue(hcho))\(MetricKey.formaldehyde.defaultUnit)")
-                }
-                return "\(prefix)\(parts.joined(separator: " | "))"
+                return prefix + (parts.isEmpty ? "在线，暂无有效读数" : parts.joined(separator: " | "))
             case .unmatched:
                 return "\(prefix)未匹配到传感器字段"
             case .authRequired(let code, _, _):
@@ -352,8 +196,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if s.isDualActive {
-            return "\(describe(.primary))\n\(describe(.secondary))\n（左键面板 · 右键菜单）"
+            let hint = s.dualStatusBarMode == .average ? "\n均值仅包含两台设备都有效的指标" : ""
+            return "\(describe(.primary))\n\(describe(.secondary))\(hint)\n（左键面板 · 右键菜单）"
         }
         return "\(describe(.primary))\n（左键面板 · 右键菜单）"
+    }
+}
+
+// 只渲染在线读数。离线的上一次成功值仅供详情页明确标注后展示。
+enum StatusBarDisplay {
+    static func title(
+        settings: AppSettings, primary: AirMonitorState, secondary: AirMonitorState,
+        attributes: [NSAttributedString.Key: Any] = [:]
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: AppIdentity.menuPrefix, attributes: attributes)
+        func append(_ text: String, co2: Double? = nil) {
+            var attrs = attributes
+            if let value = co2, value >= 1000 {
+                attrs[.foregroundColor] = value >= 1500 ? NSColor.systemRed : NSColor.systemOrange
+            }
+            result.append(NSAttributedString(string: text, attributes: attrs))
+        }
+        guard !settings.deviceHost.isEmpty else {
+            append("设置…")
+            return result
+        }
+
+        let mode = settings.isDualActive ? settings.dualStatusBarMode : .primaryOnly
+        var added = false
+        for key in settings.statusBarMetrics {
+            let first = primary.liveSnapshot?.usableValue(for: key)
+            let second = secondary.liveSnapshot?.usableValue(for: key)
+
+            func separator() {
+                if added { append(" · ") }
+                else if mode == .average { append("均 ") }
+                added = true
+            }
+
+            switch mode {
+            case .primaryOnly:
+                guard let value = first else { continue }
+                separator()
+                append(key.formatForStatusBar(value), co2: key == .co2 ? value : nil)
+            case .average:
+                guard let a = first, let b = second else { continue }
+                let value = (a + b) / 2
+                separator()
+                append(key.formatForStatusBar(value), co2: key == .co2 ? value : nil)
+            case .both:
+                guard first != nil || second != nil else { continue }
+                separator()
+                append(key.dualBarPrefix)
+                append(first.map(key.formatCompactNumber) ?? "--", co2: key == .co2 ? first : nil)
+                append("/")
+                append(second.map(key.formatCompactNumber) ?? "--", co2: key == .co2 ? second : nil)
+                append(key.dualBarSuffix)
+            }
+        }
+        if !added {
+            if case .unmatched = primary { append("Air: ?") }
+            else if mode != .primaryOnly, case .unmatched = secondary { append("Air: ?") }
+            else { append(mode == .average ? "均 --" : "Air: --") }
+        }
+        return result
     }
 }

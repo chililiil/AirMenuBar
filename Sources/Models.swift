@@ -1,4 +1,11 @@
+import Darwin
 import Foundation
+
+enum AppIdentity {
+    static let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+        ?? "AirMenuBar Beta"
+    static let menuPrefix = "β "
+}
 
 enum MetricKey: String, CaseIterable, Codable {
     case co2
@@ -51,7 +58,23 @@ enum MetricKey: String, CaseIterable, Codable {
         }
     }
 
+    // 图表、菜单栏和告警共用下列单位，不把 °F、mg/m³ 等直接当成 °C、ppm。
+    func accepts(unit: String) -> Bool {
+        let normalized = unit.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased().replacingOccurrences(of: "μ", with: "µ")
+            .replacingOccurrences(of: "³", with: "3")
+        switch self {
+        case .co2: return normalized == "ppm"
+        case .pm25, .pm10: return ["µg/m3", "ug/m3"].contains(normalized)
+        case .tvoc: return normalized == "ppb"
+        case .temperature: return ["°c", "℃", "c"].contains(normalized)
+        case .humidity: return ["%", "%rh"].contains(normalized)
+        case .formaldehyde: return normalized == "mg/m3"
+        }
+    }
+
     func formatValue(_ value: Double) -> String {
+        guard SensorReading.isRepresentable(value) else { return "--" }
         switch self {
         case .co2, .pm25, .pm10, .tvoc:
             return String(Int(value.rounded()))
@@ -63,6 +86,7 @@ enum MetricKey: String, CaseIterable, Codable {
     }
 
     func formatForStatusBar(_ value: Double) -> String {
+        guard SensorReading.isRepresentable(value) else { return "--" }
         switch self {
         case .co2:
             return "CO₂ \(Int(value.rounded()))"
@@ -82,6 +106,7 @@ enum MetricKey: String, CaseIterable, Codable {
     }
 
     func formatCompactNumber(_ value: Double) -> String {
+        guard SensorReading.isRepresentable(value) else { return "--" }
         switch self {
         case .co2, .pm25, .pm10, .tvoc:
             return String(Int(value.rounded()))
@@ -128,7 +153,7 @@ enum DualStatusBarMode: String, CaseIterable, Codable {
     var displayName: String {
         switch self {
         case .both: return "双机并列（如 CO₂ 642/815）"
-        case .average: return "双机均值（如 均 CO₂ 728）"
+        case .average: return "双机均值（如 均 CO₂ 729）"
         case .primaryOnly: return "仅显示传感器 1"
         }
     }
@@ -142,10 +167,14 @@ struct SensorReading: Equatable {
     let unit: String
     let ageMs: Int?
 
-    /// 只有当 valid 为 true、received 不为 false 且存在有限数值时才视为可用
+    // 超过 Double 可连续精确表示的整数范围时丢弃，也为均值、坐标轴留出运算余量。
+    static func isRepresentable(_ value: Double) -> Bool {
+        value.isFinite && abs(value) < 0x1p53
+    }
+
     var isUsable: Bool {
-        guard valid, received, let v = value, v.isFinite else { return false }
-        return true
+        guard valid, received, let v = value, Self.isRepresentable(v) else { return false }
+        return key.accepts(unit: unit)
     }
 }
 
@@ -192,6 +221,11 @@ enum AirMonitorState: Equatable {
         }
     }
 
+    var liveSnapshot: AirQualitySnapshot? {
+        if case .connected(let snapshot) = self { return snapshot }
+        return nil
+    }
+
     var latestSnapshot: AirQualitySnapshot? {
         switch self {
         case .connected(let snap):
@@ -229,12 +263,19 @@ final class HistoryRingBuffer {
         }
         guard !dict.isEmpty else { return }
 
+        if let last = samples.last, last.timestamp > snapshot.timestamp {
+            prune(referenceDate: snapshot.timestamp)
+        }
         samples.append(HistorySample(timestamp: snapshot.timestamp, values: dict))
         prune(referenceDate: snapshot.timestamp)
     }
 
     func prune(referenceDate: Date = Date()) {
         let cutoff = referenceDate.addingTimeInterval(-maxDuration)
+        // 系统时钟回拨时，丢弃时间轴上处于未来的点。
+        while let last = samples.last, last.timestamp > referenceDate {
+            samples.removeLast()
+        }
         if let firstValidIdx = samples.firstIndex(where: { $0.timestamp >= cutoff }) {
             if firstValidIdx > 0 {
                 samples.removeFirst(firstValidIdx)
@@ -247,14 +288,18 @@ final class HistoryRingBuffer {
         }
     }
 
-    func points(for key: MetricKey) -> [(Date, Double)] {
-        samples.compactMap { sample in
+    func points(for key: MetricKey, referenceDate: Date = Date()) -> [(Date, Double)] {
+        prune(referenceDate: referenceDate)
+        return samples.compactMap { sample in
             guard let v = sample.values[key] else { return nil }
             return (sample.timestamp, v)
         }
     }
 
-    var count: Int { samples.count }
+    var count: Int {
+        prune()
+        return samples.count
+    }
 
     func clear() {
         samples.removeAll()
@@ -262,7 +307,8 @@ final class HistoryRingBuffer {
 }
 
 struct AppSettings: Equatable {
-    static let defaultHost = "192.168.1.100"
+    // 未配置前仅显示设置提示，不向示例地址轮询。
+    static let defaultHost = ""
     static let defaultPrimaryLabel = "传感器 1"
     static let defaultSecondaryLabel = "传感器 2"
     static let defaultPollInterval: TimeInterval = 10
@@ -294,29 +340,44 @@ struct AppSettings: Equatable {
         static let co2AlertThreshold = "airmenubar.co2AlertThreshold"
     }
 
-    /// 清洗用户输入的 IP / Host（去掉 http://、https://、尾部路径与空白）
-    static func cleanHost(_ raw: String, fallback: String = defaultHost) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.isEmpty { return fallback }
+    /// 支持粘贴设备 HTTP 页面。只解析地址和端口，拒绝凭据及静默降级 HTTPS。
+    static func validatedHost(_ raw: String) -> String? {
+        var input = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if input.hasPrefix("http://") { input.removeFirst(7) }
+        let authority = String(input.prefix { !"/?#".contains($0) })
+        guard !authority.isEmpty, !authority.hasSuffix(":"),
+              authority.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-:[]".contains($0)) }),
+              let parts = URLComponents(string: "http://\(authority)"),
+              var host = parts.host, !host.isEmpty else { return nil }
 
-        if let range = s.range(of: "://") {
-            s = String(s[range.upperBound...])
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            var address = in6_addr()
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_pton(AF_INET6, String(host.dropFirst().dropLast()), &address) == 1,
+                  inet_ntop(AF_INET6, &address, &buffer, socklen_t(buffer.count)) != nil else { return nil }
+            host = "[" + String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) + "]"
+        } else {
+            if host.hasSuffix(".") { host.removeLast() }
+            let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+            guard host.count <= 253, labels.allSatisfy({
+                (1...63).contains($0.count) && $0.first != "-" && $0.last != "-"
+            }) else { return nil }
+            if host.allSatisfy({ $0.isNumber || $0 == "." }) {
+                var address = in_addr()
+                guard labels.allSatisfy({ $0.count == 1 || $0.first != "0" }),
+                      inet_pton(AF_INET, host, &address) == 1 else { return nil }
+            }
         }
-        if let slashIdx = s.firstIndex(of: "/") {
-            s = String(s[..<slashIdx])
+        // URLComponents 对超出 Int 的端口会返回 nil，不能误当作未指定端口。
+        guard let port = parts.port else {
+            return authority.contains(":") && !authority.hasSuffix("]") ? nil : host
         }
-        if let queryIdx = s.firstIndex(of: "?") {
-            s = String(s[..<queryIdx])
-        }
-        if let hashIdx = s.firstIndex(of: "#") {
-            s = String(s[..<hashIdx])
-        }
-        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.isEmpty ? fallback : s
+        guard (1...65535).contains(port) else { return nil }
+        return port == 80 ? host : "\(host):\(port)"
     }
 
-    static func cleanOptionalHost(_ raw: String) -> String {
-        cleanHost(raw, fallback: "")
+    static func cleanHost(_ raw: String) -> String {
+        validatedHost(raw) ?? defaultHost
     }
 
     static func cleanLabel(_ raw: String, fallback: String) -> String {
@@ -325,7 +386,8 @@ struct AppSettings: Equatable {
     }
 
     static func clampPollInterval(_ value: TimeInterval) -> TimeInterval {
-        min(max(value, minPollInterval), maxPollInterval)
+        guard value.isFinite else { return defaultPollInterval }
+        return min(max(value, minPollInterval), maxPollInterval)
     }
 
     static func clampCO2Threshold(_ value: Int) -> Int {
@@ -333,13 +395,15 @@ struct AppSettings: Equatable {
     }
 
     var isDualActive: Bool {
-        dualSensorEnabled && !AppSettings.cleanOptionalHost(secondaryHost).isEmpty
+        guard dualSensorEnabled, let primary = Self.validatedHost(deviceHost),
+              let secondary = Self.validatedHost(secondaryHost) else { return false }
+        return primary != secondary
     }
 
     func host(for slot: SensorSlot) -> String {
         switch slot {
         case .primary: return AppSettings.cleanHost(deviceHost)
-        case .secondary: return AppSettings.cleanOptionalHost(secondaryHost)
+        case .secondary: return AppSettings.cleanHost(secondaryHost)
         }
     }
 
@@ -354,7 +418,7 @@ struct AppSettings: Equatable {
         let host = cleanHost(defaults.string(forKey: Keys.deviceHost) ?? defaultHost)
         let primaryLbl = cleanLabel(defaults.string(forKey: Keys.primaryLabel) ?? "", fallback: defaultPrimaryLabel)
         let dualEnabled = defaults.bool(forKey: Keys.dualSensorEnabled)
-        let secHost = cleanOptionalHost(defaults.string(forKey: Keys.secondaryHost) ?? "")
+        let secHost = cleanHost(defaults.string(forKey: Keys.secondaryHost) ?? "")
         let secLbl = cleanLabel(defaults.string(forKey: Keys.secondaryLabel) ?? "", fallback: defaultSecondaryLabel)
         let dualMode = DualStatusBarMode(rawValue: defaults.string(forKey: Keys.dualStatusBarMode) ?? "") ?? .both
 
@@ -376,7 +440,7 @@ struct AppSettings: Equatable {
         return AppSettings(
             deviceHost: host,
             primaryLabel: primaryLbl,
-            dualSensorEnabled: dualEnabled,
+            dualSensorEnabled: dualEnabled && !host.isEmpty && !secHost.isEmpty && host != secHost,
             secondaryHost: secHost,
             secondaryLabel: secLbl,
             dualStatusBarMode: dualMode,
@@ -390,8 +454,8 @@ struct AppSettings: Equatable {
     func save(to defaults: UserDefaults = .standard) {
         defaults.set(AppSettings.cleanHost(deviceHost), forKey: Keys.deviceHost)
         defaults.set(AppSettings.cleanLabel(primaryLabel, fallback: AppSettings.defaultPrimaryLabel), forKey: Keys.primaryLabel)
-        defaults.set(dualSensorEnabled, forKey: Keys.dualSensorEnabled)
-        defaults.set(AppSettings.cleanOptionalHost(secondaryHost), forKey: Keys.secondaryHost)
+        defaults.set(isDualActive, forKey: Keys.dualSensorEnabled)
+        defaults.set(AppSettings.cleanHost(secondaryHost), forKey: Keys.secondaryHost)
         defaults.set(AppSettings.cleanLabel(secondaryLabel, fallback: AppSettings.defaultSecondaryLabel), forKey: Keys.secondaryLabel)
         defaults.set(dualStatusBarMode.rawValue, forKey: Keys.dualStatusBarMode)
         defaults.set(AppSettings.clampPollInterval(pollInterval), forKey: Keys.pollInterval)

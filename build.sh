@@ -44,6 +44,26 @@ swiftc \
     "${SCRIPT_DIR}/Sources/main.swift" \
     -o "${BINARY_PATH}"
 
+echo "==> 3.5. 集成 Liquid Glass 应用图标..."
+rm -f "${RESOURCES_DIR}/AppIcon.icns" "${RESOURCES_DIR}/Assets.car"
+if [[ -d "${SCRIPT_DIR}/Icon/AppIcon.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
+    xcrun actool "${SCRIPT_DIR}/Icon/AppIcon.icon" \
+        --compile "${RESOURCES_DIR}" \
+        --output-format human-readable-text \
+        --notices --warnings --errors \
+        --output-partial-info-plist /tmp/airmenubar_icon_info.plist \
+        --app-icon AppIcon \
+        --include-all-app-icons \
+        --enable-on-demand-resources NO \
+        --development-region zh_CN \
+        --target-device mac \
+        --minimum-deployment-target "${MIN_MACOS}" \
+        --platform macosx >/dev/null 2>&1 || true
+fi
+if [[ ! -f "${RESOURCES_DIR}/AppIcon.icns" ]] && [[ -f "${SCRIPT_DIR}/Resources/AppIcon.icns" ]]; then
+    cp "${SCRIPT_DIR}/Resources/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
+fi
+
 echo "==> 4. 生成 Info.plist..."
 cat > "${PLIST_PATH}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,6 +74,10 @@ cat > "${PLIST_PATH}" <<EOF
     <string>zh_CN</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>

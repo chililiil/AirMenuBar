@@ -3,32 +3,33 @@ import Foundation
 import UserNotifications
 
 protocol MonitorSensorClient: AnyObject {
-    func fetchStatus(host: String, completion: @escaping (FetchOutcome) -> Void)
+    func fetchStatus(host: String, completion: @escaping @Sendable (FetchOutcome) -> Void)
     func cancelInFlight()
 }
 
 extension SensorAPIClient: MonitorSensorClient {}
 
 protocol MonitorNotifications: AnyObject {
-    func authorizationStatus(_ completion: @escaping (UNAuthorizationStatus) -> Void)
-    func requestPermission(_ completion: @escaping (Bool, Error?) -> Void)
-    func submit(_ request: UNNotificationRequest, completion: @escaping (Error?) -> Void)
+    func authorizationStatus(_ completion: @escaping @Sendable (UNAuthorizationStatus) -> Void)
+    func requestPermission(_ completion: @escaping @Sendable (Bool, Error?) -> Void)
+    func submit(_ request: UNNotificationRequest, completion: @escaping @Sendable (Error?) -> Void)
 }
 
 extension UNUserNotificationCenter: MonitorNotifications {
-    func authorizationStatus(_ completion: @escaping (UNAuthorizationStatus) -> Void) {
+    func authorizationStatus(_ completion: @escaping @Sendable (UNAuthorizationStatus) -> Void) {
         getNotificationSettings { completion($0.authorizationStatus) }
     }
 
-    func requestPermission(_ completion: @escaping (Bool, Error?) -> Void) {
+    func requestPermission(_ completion: @escaping @Sendable (Bool, Error?) -> Void) {
         requestAuthorization(options: [.alert, .sound]) { completion($0, $1) }
     }
 
-    func submit(_ request: UNNotificationRequest, completion: @escaping (Error?) -> Void) {
+    func submit(_ request: UNNotificationRequest, completion: @escaping @Sendable (Error?) -> Void) {
         add(request) { completion($0) }
     }
 }
 
+@MainActor
 final class MonitorController {
     private let primaryClient: MonitorSensorClient
     private let secondaryClient: MonitorSensorClient
@@ -88,7 +89,7 @@ final class MonitorController {
         refreshNotificationStatus()
     }
 
-    deinit {
+    isolated deinit {
         stopPolling()
         workspace.removeObserver(self)
     }
@@ -172,7 +173,8 @@ final class MonitorController {
         pollTimer?.invalidate()
         let interval = AppSettings.clampPollInterval(settings.pollInterval)
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            self?.fetchAllActive()
+            // 这个定时器只添加到主 RunLoop。
+            MainActor.assumeIsolated { self?.fetchAllActive() }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
@@ -207,7 +209,7 @@ final class MonitorController {
         pendingFetch[slot] = requestID
 
         client.fetchStatus(host: targetHost) { [weak self] outcome in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.pendingFetch[slot] == requestID else { return }
                 self.pendingFetch[slot] = nil
                 guard !self.isSleeping, self.settings.host(for: slot) == targetHost else { return }
@@ -277,7 +279,7 @@ final class MonitorController {
 
     // MARK: - Opt-in CO₂ Notifications
 
-    func refreshNotificationStatus(completion: ((String) -> Void)? = nil) {
+    func refreshNotificationStatus(completion: (@MainActor @Sendable (String) -> Void)? = nil) {
         guard let notifications else {
             notificationStatusText = "当前非 .app 环境，系统通知不可用"
             completion?(notificationStatusText)
@@ -287,7 +289,7 @@ final class MonitorController {
         let id = UUID()
         statusRequestID = id
         notifications.authorizationStatus { [weak self] status in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.statusRequestID == id else { return }
                 switch status {
                 case .authorized, .provisional:
@@ -304,7 +306,7 @@ final class MonitorController {
         }
     }
 
-    private func requestNotificationPermission(completion: @escaping (Bool, String) -> Void) {
+    private func requestNotificationPermission(completion: @escaping @MainActor @Sendable (Bool, String) -> Void) {
         guard let notifications else {
             notificationStatusText = "非 .app 包环境，已安全降级"
             completion(false, notificationStatusText)
@@ -314,7 +316,7 @@ final class MonitorController {
         let id = UUID()
         statusRequestID = id
         notifications.requestPermission { [weak self] granted, error in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 let message: String
                 if let error {
@@ -344,7 +346,7 @@ final class MonitorController {
         }
     }
 
-    func sendTestNotification(completion: @escaping (String) -> Void) {
+    func sendTestNotification(completion: @escaping @MainActor @Sendable (String) -> Void) {
         requestNotificationPermission { [weak self] granted, statusMsg in
             guard granted, let notifications = self?.notifications else {
                 completion(statusMsg)
@@ -402,7 +404,7 @@ final class MonitorController {
         alert.checkingPermission = id
         alerts[slot] = alert
         notifications.authorizationStatus { [weak self] status in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.alerts[slot]?.checkingPermission == id else { return }
                 self.alerts[slot]?.checkingPermission = nil
                 // 授权回调发生时读数和设置都可能已变化，只使用最新在线值。
@@ -434,7 +436,7 @@ final class MonitorController {
         alerts[slot]?.sending = id
         alerts[slot]?.armed = false
         notifications.submit(request) { [weak self] error in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.alerts[slot]?.sending == id else { return }
                 self.alerts[slot]?.sending = nil
                 if let error {

@@ -32,7 +32,7 @@ PLIST_PATH="$CONTENTS_DIR/Info.plist"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "==> 编译 $APP_NAME $VERSION ($BUILD_NUMBER)"
-swiftc -O -target "arm64-apple-macos${MIN_MACOS}" \
+swiftc -swift-version 6 -O -target "arm64-apple-macos${MIN_MACOS}" \
     -framework AppKit -framework Foundation -framework UserNotifications \
     "$SCRIPT_DIR"/Sources/*.swift -o "$MACOS_DIR/$EXECUTABLE"
 

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 enum ParseOutcome: Equatable {
     case matched(AirQualitySnapshot)
@@ -507,13 +508,15 @@ enum FetchOutcome {
     case failure(reason: String)
 }
 
-final class SensorAPIClient {
+final class SensorAPIClient: Sendable {
     private let session: URLSession
-    private var currentTask: URLSessionDataTask?
-    private var preferredEndpointByHost: [String: SensorEndpoint] = [:]
-    private let lock = NSLock()
-    // 同一客户端可能在旧响应的回退链执行时已被分配给另一台设备。
-    private var activeFetch: UUID?
+    // 任务、当前请求与成功协议必须同时更新，防止旧回退链干扰新设备。
+    private struct RequestState {
+        var currentTask: URLSessionDataTask?
+        var preferredEndpointByHost: [String: SensorEndpoint] = [:]
+        var activeFetch: UUID?
+    }
+    private let state = Mutex(RequestState())
 
     init(session: URLSession? = nil) {
         if let session {
@@ -531,36 +534,30 @@ final class SensorAPIClient {
     }
 
     func cancelInFlight() {
-        lock.lock()
-        let task = currentTask
-        currentTask = nil
-        activeFetch = nil
-        lock.unlock()
+        let task = state.withLock { state in
+            let task = state.currentTask
+            state.currentTask = nil
+            state.activeFetch = nil
+            return task
+        }
         task?.cancel()
     }
 
-    func fetchStatus(host: String, completion: @escaping (FetchOutcome) -> Void) {
+    func fetchStatus(host: String, completion: @escaping @Sendable (FetchOutcome) -> Void) {
         guard let cleanedHost = AppSettings.validatedHost(host) else {
             completion(.failure(reason: "未配置有效的设备地址"))
             return
         }
 
-        lock.lock()
-        if activeFetch != nil {
-            lock.unlock()
-            return
-        }
         let fetchID = UUID()
-        activeFetch = fetchID
-        let all = SensorEndpoint.allCases
-        let ordered: [SensorEndpoint]
-        if let preferred = preferredEndpointByHost[cleanedHost] {
-            ordered = [preferred] + all.filter { $0 != preferred }
-        } else {
-            ordered = all
+        let ordered = state.withLock { state -> [SensorEndpoint] in
+            guard state.activeFetch == nil else { return [] }
+            state.activeFetch = fetchID
+            let all = SensorEndpoint.allCases
+            guard let preferred = state.preferredEndpointByHost[cleanedHost] else { return all }
+            return [preferred] + all.filter { $0 != preferred }
         }
-        lock.unlock()
-
+        guard !ordered.isEmpty else { return }
         executeChain(fetchID: fetchID, endpoints: ordered, index: 0, host: cleanedHost, completion: completion)
     }
 
@@ -569,7 +566,7 @@ final class SensorAPIClient {
         endpoints: [SensorEndpoint],
         index: Int,
         host: String,
-        completion: @escaping (FetchOutcome) -> Void
+        completion: @escaping @Sendable (FetchOutcome) -> Void
     ) {
         let endpoint = endpoints[index]
         execute(fetchID: fetchID, endpoint: endpoint, host: host) { [weak self] outcome, shouldFallback in
@@ -587,39 +584,30 @@ final class SensorAPIClient {
         host: String,
         endpoint: SensorEndpoint,
         outcome: FetchOutcome,
-        completion: @escaping (FetchOutcome) -> Void
+        completion: @escaping @Sendable (FetchOutcome) -> Void
     ) {
-        lock.lock()
-        guard activeFetch == fetchID else {
-            lock.unlock()
-            return
+        let isCurrent = state.withLock { state in
+            guard state.activeFetch == fetchID else { return false }
+            state.currentTask = nil
+            state.activeFetch = nil
+            if case .snapshot = outcome { state.preferredEndpointByHost[host] = endpoint }
+            return true
         }
-        currentTask = nil
-        activeFetch = nil
-        if case .snapshot = outcome {
-            preferredEndpointByHost[host] = endpoint
-        }
-        lock.unlock()
-        completion(outcome)
+        if isCurrent { completion(outcome) }
     }
 
     private func execute(
         fetchID: UUID,
         endpoint: SensorEndpoint,
         host: String,
-        completion: @escaping (FetchOutcome, Bool) -> Void
+        completion: @escaping @Sendable (FetchOutcome, Bool) -> Void
     ) {
         guard let request = endpoint.buildRequest(host: host) else {
             completion(.failure(reason: "无效的设备地址：\(host)"), false)
             return
         }
 
-        lock.lock()
-        guard activeFetch == fetchID else {
-            lock.unlock()
-            return
-        }
-        let task = session.dataTask(with: request) { data, response, error in
+        let handleResponse: @Sendable (Data?, URLResponse?, Error?) -> Void = { data, response, error in
             if let error = error as NSError? {
                 let reason: String
                 switch error.code {
@@ -667,8 +655,12 @@ final class SensorAPIClient {
             }
         }
 
-        currentTask = task
-        lock.unlock()
-        task.resume()
+        let task = state.withLock { state -> URLSessionDataTask? in
+            guard state.activeFetch == fetchID else { return nil }
+            let task = session.dataTask(with: request, completionHandler: handleResponse)
+            state.currentTask = task
+            return task
+        }
+        task?.resume()
     }
 }

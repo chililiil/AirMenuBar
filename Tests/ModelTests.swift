@@ -6,6 +6,7 @@ func sampleSnapshot(_ json: String, date: Date = Date(), host: String = "sensor.
     return snap
 }
 
+@MainActor
 func testModels() {
     for (input, expected) in [
         ("  http://Desk.Local.:80/ui/#wifi ", "desk.local"), ("Sensor:8080", "sensor:8080"),
@@ -61,6 +62,7 @@ func testModels() {
     }
 }
 
+@MainActor
 func testStatus() {
     let domain = "AirMenuBar.status-tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: domain)!

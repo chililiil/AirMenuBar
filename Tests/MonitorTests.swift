@@ -2,7 +2,7 @@ import AppKit
 import UserNotifications
 
 // 用队列标记确认已提交的主线程回调执行完毕，不依赖固定 sleep 时间。
-private func drainMonitorCallbacks() {
+func drainMonitorCallbacks() {
     let marker = DispatchSemaphore(value: 0)
     DispatchQueue.main.async { marker.signal() }
     let limit = Date().addingTimeInterval(2)
@@ -12,18 +12,18 @@ private func drainMonitorCallbacks() {
     }
 }
 
-private final class MonitorClientStub: MonitorSensorClient {
+final class MonitorClientStub: MonitorSensorClient {
     private(set) var requests: [String] = []
     private(set) var pending: ((FetchOutcome) -> Void)?
 
-    func fetchStatus(host: String, completion: @escaping (FetchOutcome) -> Void) {
+    func fetchStatus(host: String, completion: @escaping @Sendable (FetchOutcome) -> Void) {
         requests.append(host)
         pending = completion
     }
 
     func cancelInFlight() { pending = nil }
 
-    func respond(_ outcome: FetchOutcome) {
+    @MainActor func respond(_ outcome: FetchOutcome) {
         guard let callback = pending else {
             check(false, "没有等待响应的监控请求")
             return
@@ -39,15 +39,15 @@ private final class MonitorNotificationsStub: MonitorNotifications {
     var submissions: [UNNotificationRequest] = []
     var deliveries: [(Error?) -> Void] = []
 
-    func authorizationStatus(_ completion: @escaping (UNAuthorizationStatus) -> Void) {
+    func authorizationStatus(_ completion: @escaping @Sendable (UNAuthorizationStatus) -> Void) {
         checks.append(completion)
     }
 
-    func requestPermission(_ completion: @escaping (Bool, Error?) -> Void) {
+    func requestPermission(_ completion: @escaping @Sendable (Bool, Error?) -> Void) {
         permissions.append(completion)
     }
 
-    func submit(_ request: UNNotificationRequest, completion: @escaping (Error?) -> Void) {
+    func submit(_ request: UNNotificationRequest, completion: @escaping @Sendable (Error?) -> Void) {
         submissions.append(request)
         deliveries.append(completion)
     }
@@ -59,7 +59,7 @@ private final class MonitorNotificationsStub: MonitorNotifications {
         drainMonitorCallbacks()
     }
 
-    func finish(_ error: Error? = nil) {
+    @MainActor func finish(_ error: Error? = nil) {
         guard !deliveries.isEmpty else {
             check(false, "没有等待系统回调的通知")
             return
@@ -69,6 +69,7 @@ private final class MonitorNotificationsStub: MonitorNotifications {
     }
 }
 
+@MainActor
 func testMonitor() {
     let domain = "AirMenuBar.monitor-tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: domain)!

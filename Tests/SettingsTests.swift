@@ -1,5 +1,6 @@
 import Foundation
 
+@MainActor
 func testSettings() {
     let a = "192.168.1.15"
     let b = "192.168.1.20"

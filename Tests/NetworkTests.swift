@@ -1,12 +1,12 @@
 import Foundation
+import Synchronization
 
 // URLProtocol 拦截全部请求。所有地址使用 .invalid，测试不枚举本机网卡。
 private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
-    private static let lock = NSLock()
-    private static var seen: [String: [String]] = [:]
+    private static let seen = Mutex<[String: [String]]>([:])
 
     static func requests(_ host: String) -> [String] {
-        lock.withLock { seen[host] ?? [] }
+        seen.withLock { $0[host] ?? [] }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -17,7 +17,7 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         let url = request.url!
         let host = url.host!
         let kind = request.value(forHTTPHeaderField: "Content-Type") ?? request.httpMethod!
-        Self.lock.withLock { Self.seen[host, default: []].append(kind) }
+        Self.seen.withLock { $0[host, default: []].append(kind) }
         let code: Int
         let data: Data
         switch host {
@@ -61,17 +61,18 @@ func processUntil(_ ready: () -> Bool, timeout: TimeInterval = 4) -> Bool {
     return ready()
 }
 
+@MainActor
 func testNetwork() {
     let session = fixtureSession()
     defer { session.invalidateAndCancel() }
     let api = SensorAPIClient(session: session)
     func fetch(_ host: String) -> FetchOutcome? {
-        var outcome: FetchOutcome?
+        let outcome = Mutex<FetchOutcome?>(nil)
         api.fetchStatus(host: host) { result in
-            DispatchQueue.main.async { outcome = result }
+            outcome.withLock { $0 = result }
         }
-        check(processUntil { outcome != nil }, "请求未结束 \(host)")
-        return outcome
+        check(processUntil { outcome.withLock { $0 != nil } }, "请求未结束 \(host)")
+        return outcome.withLock { $0 }
     }
 
     if case .snapshot(let snap) = fetch("binary.invalid") {
@@ -90,12 +91,12 @@ func testNetwork() {
         check(snap.endpointPath == SensorEndpoint.statusGet.rawValue, "POST 均不适用时回退到 GET")
     } else { check(false, "应兼容仅提供 GET 的设备") }
 
-    var oldCallback = false
-    api.fetchStatus(host: "waiting.invalid") { _ in DispatchQueue.main.async { oldCallback = true } }
+    let oldCallback = Mutex(false)
+    api.fetchStatus(host: "waiting.invalid") { _ in oldCallback.withLock { $0 = true } }
     check(processUntil { FixtureProtocol.requests("waiting.invalid").count == 1 }, "让旧请求处于等待中")
     api.cancelInFlight()
     if case .snapshot(let snap) = fetch("next.invalid") {
-        check(snap.deviceHost == "next.invalid" && !oldCallback, "旧取消回调不能清空新请求")
+        check(snap.deviceHost == "next.invalid" && !oldCallback.withLock { $0 }, "旧取消回调不能清空新请求")
     } else { check(false, "取消后新请求应成功") }
 
     let scanner = DeviceScanner(session: fixtureSession())

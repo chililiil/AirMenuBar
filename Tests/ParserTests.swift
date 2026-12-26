@@ -1,5 +1,6 @@
 import Foundation
 
+@MainActor
 func testParser() {
     func parse(_ data: Data) -> ParseOutcome {
         SensorParser.parse(data: data, endpoint: "fixture", host: "sensor.invalid")

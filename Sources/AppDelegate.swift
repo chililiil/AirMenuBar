@@ -1,6 +1,7 @@
 import AppKit
 import UserNotifications
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let controller = MonitorController()
     private var statusItem: NSStatusItem!

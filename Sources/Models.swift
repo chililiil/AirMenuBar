@@ -167,6 +167,9 @@ struct SensorReading: Equatable {
     let received: Bool
     let unit: String
     let ageMs: Int?
+    var maxAgeMs: Int? = nil
+    var expired = false
+    var invalidTiming = false
 
     // 超过 Double 可连续精确表示的整数范围时丢弃，也为均值、坐标轴留出运算余量。
     static func isRepresentable(_ value: Double) -> Bool {
@@ -174,7 +177,7 @@ struct SensorReading: Equatable {
     }
 
     var isUsable: Bool {
-        guard valid, received, let v = value, Self.isRepresentable(v) else { return false }
+        guard valid, received, !expired, !invalidTiming, let v = value, Self.isRepresentable(v) else { return false }
         return key.accepts(unit: unit)
     }
 }
@@ -189,10 +192,11 @@ struct AirQualitySnapshot: Equatable {
     let rssi: Int?
     let co2WarmupRemaining: Int?
     let formaldehydePresent: Bool?
-    let readings: [MetricKey: SensorReading]
+    var readings: [MetricKey: SensorReading]
     let rawJSON: String
 
     func usableValue(for key: MetricKey) -> Double? {
+        if key == .co2, (co2WarmupRemaining ?? 0) > 0 { return nil }
         guard let reading = readings[key], reading.isUsable else { return nil }
         return reading.value
     }
@@ -350,6 +354,7 @@ struct AppSettings: Equatable {
     var statusBarMetrics: [MetricKey]
     var co2AlertEnabled: Bool
     var co2AlertThreshold: Int
+    var smartAlerts = SmartAlertSettings()
 
     private enum Keys {
         static let deviceHost = "airmenubar.deviceHost"
@@ -471,7 +476,8 @@ struct AppSettings: Equatable {
             pollInterval: interval,
             statusBarMetrics: metrics,
             co2AlertEnabled: alertEnabled,
-            co2AlertThreshold: threshold
+            co2AlertThreshold: threshold,
+            smartAlerts: SmartAlertSettings.load(from: defaults)
         )
     }
 
@@ -487,5 +493,6 @@ struct AppSettings: Equatable {
         defaults.set(validMetrics.map { $0.rawValue }, forKey: Keys.statusBarMetrics)
         defaults.set(co2AlertEnabled, forKey: Keys.co2AlertEnabled)
         defaults.set(AppSettings.clampCO2Threshold(co2AlertThreshold), forKey: Keys.co2AlertThreshold)
+        smartAlerts.save(to: defaults)
     }
 }

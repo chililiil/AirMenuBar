@@ -33,11 +33,16 @@ final class MonitorClientStub: MonitorSensorClient {
     }
 }
 
-private final class MonitorNotificationsStub: MonitorNotifications {
+final class MonitorNotificationsStub: MonitorNotifications {
     var checks: [(UNAuthorizationStatus) -> Void] = []
     var permissions: [(Bool, Error?) -> Void] = []
     var submissions: [UNNotificationRequest] = []
     var deliveries: [(Error?) -> Void] = []
+    var removals: [String] = []
+
+    func removeAlert(identifier: String) {
+        removals.append(identifier)
+    }
 
     func authorizationStatus(_ completion: @escaping @Sendable (UNAuthorizationStatus) -> Void) {
         checks.append(completion)
@@ -92,7 +97,7 @@ func testMonitor() {
     func reading(_ value: Double, host: String = "a.invalid", unit: String = "ppm") -> FetchOutcome {
         let co2 = SensorReading(key: .co2, value: value, valid: true, received: true, unit: unit, ageMs: 0)
         return .snapshot(AirQualitySnapshot(
-            timestamp: Date(), endpointPath: "fixture", deviceHost: host, deviceName: nil,
+            timestamp: clock, endpointPath: "fixture", deviceHost: host, deviceName: nil,
             hardwareModel: nil, firmwareVersion: nil, rssi: nil, co2WarmupRemaining: nil,
             formaldehydePresent: nil, readings: [.co2: co2], rawJSON: "{}"
         ))
@@ -141,6 +146,7 @@ func testMonitor() {
     check(primary.pending == nil, "睡眠中不得刷新")
     workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
     drainMonitorCallbacks()
+    check(monitor.primaryState.liveSnapshot == nil, "唤醒后收到新读数前不得展示在线值")
     check(monitor.primaryHistory.count == 1, "唤醒后忽略睡眠前的回调")
     sample(1000)
     check(monitor.primaryHistory.count == 2, "唤醒后能手动刷新")

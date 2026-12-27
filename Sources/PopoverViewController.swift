@@ -377,9 +377,9 @@ final class MetricCardView: NSView {
         updateVisualHierarchy()
     }
 
-    func update(reading: SensorReading?, isStaleOffline: Bool) {
+    func update(reading: SensorReading?, isStaleOffline: Bool, condition: ReadingFreshness = .missing) {
         currentAlertAccent = nil
-        if let reading = reading, reading.isUsable, let val = reading.value {
+        if condition == .fresh, let reading, reading.isUsable, let val = reading.value {
             valueLabel.stringValue = metric.formatValue(val)
             unitLabel.stringValue = reading.unit
             if isStaleOffline {
@@ -393,10 +393,10 @@ final class MetricCardView: NSView {
                     currentAlertAccent = .systemOrange
                 }
             }
-        } else if let reading = reading, !reading.isUsable {
+        } else if condition != .missing {
             valueLabel.stringValue = "--"
             valueLabel.textColor = .tertiaryLabelColor
-            unitLabel.stringValue = metric.accepts(unit: reading.unit) ? "无效/过期" : "单位不符"
+            unitLabel.stringValue = condition.label
         } else {
             valueLabel.stringValue = "--"
             valueLabel.textColor = .tertiaryLabelColor
@@ -813,15 +813,16 @@ final class PopoverViewController: NSViewController {
         guard isViewLoaded else { return }
 
         let settings = controller.settings
+        let now = Date()
         if !settings.isDualActive {
             activeSlot = .primary
             dualSectionStack.isHidden = true
         } else {
             dualSectionStack.isHidden = false
-            sensorSegmented.setLabel(segmentTitle(for: .primary), forSegment: 0)
-            sensorSegmented.setLabel(segmentTitle(for: .secondary), forSegment: 1)
+            sensorSegmented.setLabel(segmentTitle(for: .primary, now: now), forSegment: 0)
+            sensorSegmented.setLabel(segmentTitle(for: .secondary, now: now), forSegment: 1)
             sensorSegmented.selectedSegment = activeSlot.rawValue
-            dualSummaryLabel.stringValue = buildDualComparisonLine()
+            dualSummaryLabel.stringValue = buildDualComparisonLine(now: now)
         }
 
         let state = controller.state(for: activeSlot)
@@ -841,33 +842,40 @@ final class PopoverViewController: NSViewController {
             metaLabel.stringValue = host.isEmpty ? "尚未配置设备" : "设备地址：\(host) · 等待首次响应"
 
         case .connected(let snap):
-            statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
             let name = settings.isDualActive ? settings.label(for: activeSlot) : (snap.deviceName ?? "空气检测仪")
             titleLabel.stringValue = AppIdentity.menuPrefix + [name, snap.hardwareModel].compactMap { $0 }.joined(separator: " · ")
             var subParts: [String] = []
+            let conditions = MetricKey.allCases.map {
+                snap.freshness(for: $0, at: now, pollInterval: settings.pollInterval)
+            }
+            let live = conditions.contains(.fresh)
+            statusDot.layer?.backgroundColor = (live ? NSColor.systemGreen : NSColor.systemOrange).cgColor
+            if conditions.contains(.expired) { subParts.append(live ? "部分过期" : "读数已过期") }
+            if let warmup = snap.co2WarmupRemaining, conditions.contains(.warmingUp) {
+                subParts.append("CO₂ 预热中（上报剩余 \(warmup) 秒）")
+            }
+            if !live && subParts.isEmpty { subParts.append("在线，暂无有效读数") }
             if let ver = snap.firmwareVersion, !ver.isEmpty {
                 subParts.append(ver.lowercased().hasPrefix("v") ? ver : "v\(ver)")
             }
             if let rssi = snap.rssi { subParts.append("Wi-Fi \(rssi) dBm") }
-            if let warmup = snap.co2WarmupRemaining, warmup > 0 {
-                subParts.append("CO₂ 预热剩余 \(warmup)s")
-            }
             subtitleLabel.stringValue = subParts.isEmpty ? "在线" : subParts.joined(separator: " · ")
 
             alertBannerLabel.isHidden = true
             for key in MetricKey.primarySix {
-                metricCards[key]?.update(reading: snap.reading(for: key), isStaleOffline: false)
+                metricCards[key]?.update(reading: snap.reading(for: key), isStaleOffline: false,
+                                         condition: snap.freshness(for: key, at: now, pollInterval: settings.pollInterval))
             }
-            updateFormaldehydeBanner(snapshot: snap)
+            updateFormaldehydeBanner(snapshot: snap, now: now)
 
             let timeStr = Self.timeFormatter.string(from: snap.timestamp)
             metaLabel.stringValue = "更新于 \(timeStr) · 地址：\(snap.deviceHost)\n接口：\(snap.endpointPath)"
 
-        case .unmatched(let endpoint, _, let ts):
+        case .unmatched(let endpoint, let body, let ts):
             statusDot.layer?.backgroundColor = NSColor.systemYellow.cgColor
             titleLabel.stringValue = "\(slotPrefix)\(AppIdentity.displayName)"
             subtitleLabel.stringValue = "未获得可识别的传感器数据"
-            alertBannerLabel.stringValue = "设备返回错误或数据格式不匹配，可点“复制 JSON”查看响应。"
+            alertBannerLabel.stringValue = body.isEmpty ? "设备已响应，请检查接口或固件版本。" : "设备返回错误或格式不匹配，可点“复制 JSON”查看响应。"
             alertBannerLabel.isHidden = false
             for key in MetricKey.primarySix {
                 metricCards[key]?.update(reading: nil, isStaleOffline: false)
@@ -897,7 +905,8 @@ final class PopoverViewController: NSViewController {
             alertBannerLabel.isHidden = false
 
             for key in MetricKey.primarySix {
-                metricCards[key]?.update(reading: lastSnap?.reading(for: key), isStaleOffline: true)
+                let lastStatus = lastSnap.map { $0.freshness(for: key, at: $0.timestamp, pollInterval: settings.pollInterval) }
+                metricCards[key]?.update(reading: lastSnap?.reading(for: key), isStaleOffline: true, condition: lastStatus ?? .missing)
             }
             updateFormaldehydeBanner(snapshot: nil)
 
@@ -916,13 +925,15 @@ final class PopoverViewController: NSViewController {
         updateChart()
     }
 
-    private func segmentTitle(for slot: SensorSlot) -> String {
+    private func segmentTitle(for slot: SensorSlot, now: Date) -> String {
         let label = controller.settings.label(for: slot)
         switch controller.state(for: slot) {
         case .connected(let snap):
-            if let co2 = snap.usableValue(for: .co2) {
+            if let co2 = snap.freshValue(for: .co2, at: now, pollInterval: controller.settings.pollInterval) {
                 return "\(label) · \(MetricKey.co2.formatValue(co2))"
             }
+            let condition = snap.freshness(for: .co2, at: now, pollInterval: controller.settings.pollInterval)
+            if condition == .warmingUp || condition == .expired { return "\(label) · \(condition.label)" }
             return "\(label) · 在线"
         case .offline:
             return "\(label) · 离线"
@@ -935,29 +946,34 @@ final class PopoverViewController: NSViewController {
         }
     }
 
-    private func buildDualComparisonLine() -> String {
+    private func buildDualComparisonLine(now: Date) -> String {
         let s = controller.settings
         let pSnap = controller.primaryState.liveSnapshot
         let sSnap = controller.secondaryState.liveSnapshot
 
         func brief(_ label: String, _ snap: AirQualitySnapshot?) -> String {
             guard let snap = snap else { return "\(label) --" }
-            let co2 = snap.usableValue(for: .co2).map { "CO₂ \(MetricKey.co2.formatValue($0))" } ?? "CO₂ --"
-            let temp = snap.usableValue(for: .temperature).map { String(format: "%.1f°C", $0) } ?? "--°C"
+            let co2 = snap.freshValue(for: .co2, at: now, pollInterval: s.pollInterval).map { "CO₂ \(MetricKey.co2.formatValue($0))" } ?? "CO₂ --"
+            let temp = snap.freshValue(for: .temperature, at: now, pollInterval: s.pollInterval).map { String(format: "%.1f°C", $0) } ?? "--°C"
             return "\(label) \(co2) · \(temp)"
         }
         return "\(brief(s.label(for: .primary), pSnap))  |  \(brief(s.label(for: .secondary), sSnap))"
     }
 
-    private func updateFormaldehydeBanner(snapshot: AirQualitySnapshot?) {
+    private func updateFormaldehydeBanner(snapshot: AirQualitySnapshot?, now: Date = Date()) {
         if let snap = snapshot,
            let reading = snap.reading(for: .formaldehyde),
-           reading.isUsable,
-           let val = reading.value {
+           let val = snap.freshValue(for: .formaldehyde, at: now, pollInterval: controller.settings.pollInterval) {
             hchoLabel.stringValue = "甲醛（HCHO）  \(MetricKey.formaldehyde.formatValue(val)) \(reading.unit)"
             hchoGlassView.isHidden = false
             hchoHeightConstraint?.constant = 30
 
+        } else if let snap = snapshot, snap.formaldehydePresent == true ||
+                    snap.freshness(for: .formaldehyde, at: now, pollInterval: controller.settings.pollInterval) == .expired {
+            let condition = snap.freshness(for: .formaldehyde, at: now, pollInterval: controller.settings.pollInterval)
+            hchoLabel.stringValue = "甲醛（HCHO）  \(condition.label)"
+            hchoGlassView.isHidden = false
+            hchoHeightConstraint?.constant = 30
         } else {
             hchoGlassView.isHidden = true
             hchoHeightConstraint?.constant = 0

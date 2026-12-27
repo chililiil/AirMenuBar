@@ -30,6 +30,21 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         case "auth.invalid":
             code = 401
             data = Data()
+        case "error.invalid":
+            code = 503
+            data = Data(#"{"code":"unavailable"}"#.utf8)
+        case "unsupported.invalid":
+            code = 404
+            data = Data()
+        case "html.invalid":
+            code = 200
+            data = Data(repeating: 0x61, count: 7000)
+        case "partial.invalid" where kind == "application/json":
+            code = 405
+            data = Data()
+        case "partial.invalid", "timeout.invalid":
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
         case "busy.invalid":
             code = 200
             data = Data(#"{"code":"busy","data":{"co2":999}}"#.utf8)
@@ -87,6 +102,17 @@ func testNetwork() {
     if case .unmatched(_, let raw) = fetch("busy.invalid") {
         check(raw.contains("busy"), "设备错误保持原始响应，不能当作成功读数")
     } else { check(false, "busy 响应不应成功") }
+    for (host, status, count) in [("error.invalid", "503", 1), ("unsupported.invalid", "404", 4),
+                                  ("html.invalid", "200", 4), ("partial.invalid", "405", 2)] {
+        if case .unmatched(let endpoint, let body) = fetch(host) {
+            check(endpoint.contains("HTTP \(status)") && FixtureProtocol.requests(host).count == count,
+                  "有 HTTP 响应不能触发断线提醒 \(host)")
+            check(body.utf8.count <= 4096, "诊断信息限制长度")
+        } else { check(false, "响应错误被误判为断线 \(host)") }
+    }
+    if case .failure(let reason) = fetch("timeout.invalid") {
+        check(reason.contains("超时"), "真正的连接超时才进入离线状态")
+    } else { check(false, "应识别真正的连接超时") }
     if case .snapshot(let snap) = fetch("get.invalid") {
         check(snap.endpointPath == SensorEndpoint.statusGet.rawValue, "POST 均不适用时回退到 GET")
     } else { check(false, "应兼容仅提供 GET 的设备") }

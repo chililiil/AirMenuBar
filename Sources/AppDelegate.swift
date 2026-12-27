@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var popoverVC: PopoverViewController!
     private var settingsWindowController: SettingsWindowController?
     private var historyWindowController: HistoryWindowController?
+    private var expiryTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -26,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        expiryTimer?.invalidate()
         controller.archive?.flush()
     }
 
@@ -38,9 +40,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func refreshUI() {
+        let now = Date()
         updateStatusItemTitle()
         if popover.isShown { popoverVC.renderAll() }
         historyWindowController?.refreshIfNeeded()
+        scheduleExpiry(after: now)
+    }
+
+    // 设备声明的失效时间可能短于轮询周期。只重绘一次，不主动发出请求或保存数据。
+    private func scheduleExpiry(after now: Date) {
+        let interval = controller.settings.pollInterval
+        var earliest = controller.primaryState.liveSnapshot?.nextExpiry(after: now, pollInterval: interval)
+        if controller.settings.isDualActive,
+           let other = controller.secondaryState.liveSnapshot?.nextExpiry(after: now, pollInterval: interval) {
+            earliest = min(other, earliest ?? .distantFuture)
+        }
+        guard let earliest else {
+            expiryTimer?.invalidate()
+            expiryTimer = nil
+            return
+        }
+        let deadline = earliest.addingTimeInterval(0.05)
+        if let expiryTimer, expiryTimer.isValid {
+            expiryTimer.fireDate = deadline
+        } else {
+            let timer = Timer(fireAt: deadline, interval: 0, target: self, selector: #selector(expireDisplay),
+                              userInfo: nil, repeats: false)
+            timer.tolerance = 0.15
+            RunLoop.main.add(timer, forMode: .common)
+            expiryTimer = timer
+        }
+    }
+
+    @objc private func expireDisplay() {
+        expiryTimer = nil
+        refreshUI()
     }
 
     /// 配置标准 Edit 菜单，确保设置窗口输入框内 Cmd+C / Cmd+V / Cmd+A / Cmd+X 正常工作
@@ -211,10 +245,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case .loading:
                 return "\(prefix)正在连接 \(s.host(for: slot))"
             case .connected(let snap):
+                let now = Date()
                 var parts: [String] = []
                 for key in MetricKey.allCases {
-                    if let val = snap.usableValue(for: key) {
+                    if let val = snap.freshValue(for: key, at: now, pollInterval: s.pollInterval) {
                         parts.append("\(key.displayName) \(key.formatValue(val))\(key.defaultUnit)")
+                    } else {
+                        let condition = snap.freshness(for: key, at: now, pollInterval: s.pollInterval)
+                        if condition != .missing { parts.append("\(key.displayName) \(condition.label)") }
                     }
                 }
                 return prefix + (parts.isEmpty ? "在线，暂无有效读数" : parts.joined(separator: " | "))
@@ -239,7 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 enum StatusBarDisplay {
     static func title(
         settings: AppSettings, primary: AirMonitorState, secondary: AirMonitorState,
-        attributes: [NSAttributedString.Key: Any] = [:]
+        attributes: [NSAttributedString.Key: Any] = [:], at now: Date = Date()
     ) -> NSAttributedString {
         let result = NSMutableAttributedString(string: AppIdentity.menuPrefix, attributes: attributes)
         func append(_ text: String, co2: Double? = nil) {
@@ -257,8 +295,8 @@ enum StatusBarDisplay {
         let mode = settings.isDualActive ? settings.dualStatusBarMode : .primaryOnly
         var added = false
         for key in settings.statusBarMetrics {
-            let first = primary.liveSnapshot?.usableValue(for: key)
-            let second = secondary.liveSnapshot?.usableValue(for: key)
+            let first = primary.liveSnapshot?.freshValue(for: key, at: now, pollInterval: settings.pollInterval)
+            let second = secondary.liveSnapshot?.freshValue(for: key, at: now, pollInterval: settings.pollInterval)
 
             func separator() {
                 if added { append(" · ") }
@@ -287,8 +325,14 @@ enum StatusBarDisplay {
             }
         }
         if !added {
+            let states = mode == .primaryOnly ? [primary] : [primary, secondary]
+            let reasons = states.compactMap(\.liveSnapshot).flatMap { snapshot in
+                settings.statusBarMetrics.map { snapshot.freshness(for: $0, at: now, pollInterval: settings.pollInterval) }
+            }
             if case .unmatched = primary { append("Air: ?") }
             else if mode != .primaryOnly, case .unmatched = secondary { append("Air: ?") }
+            else if reasons.contains(.warmingUp) { append("预热中") }
+            else if reasons.contains(.expired) { append("已过期") }
             else { append(mode == .average ? "均 --" : "Air: --") }
         }
         return result

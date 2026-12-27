@@ -322,7 +322,8 @@ enum SensorParser {
         let hasUsableReading = parsedReadings.values.contains { $0.isUsable }
         let isExplicitSensorsPayload = (payload["sensors"] as? [String: Any]) != nil
 
-        guard hasUsableReading || (isExplicitSensorsPayload && hasAnyKnownSensorKey) else {
+        let hasExpiredReading = parsedReadings.values.contains { $0.expired }
+        guard hasUsableReading || hasExpiredReading || (isExplicitSensorsPayload && hasAnyKnownSensorKey) else {
             return .unmatched(rawJSON: rawText)
         }
 
@@ -366,23 +367,30 @@ enum SensorParser {
             let valid = dict["valid"].map { parseBool($0) == true } ?? (key != .formaldehyde)
             let received = dict["received"].map { parseBool($0) == true } ?? true
             let unit = (dict["unit"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? key.defaultUnit
-            let age = parseDouble(dict["age_ms"])
-            // 仅按设备给出的最大允许时长判断读数是否过期。
-            let expired: Bool
-            if let age, let maxAge = parseDouble(dict["max_age_ms"]) {
-                expired = age > maxAge
-            } else {
-                expired = false
+            // 缺少时间元数据时兼容旧固件。存在但越界的时长不能作为新鲜读数使用。
+            var invalidTiming = false
+            func milliseconds(_ field: String) -> Int? {
+                guard let raw = dict[field], !(raw is NSNull) else { return nil }
+                guard let value = parseDouble(raw), value >= 0, let result = Int(exactly: value.rounded()) else {
+                    invalidTiming = true
+                    return nil
+                }
+                return result
             }
+            let age = milliseconds("age_ms")
+            let maxAge = milliseconds("max_age_ms")
             let numericValue = parseReadingValue(dict["value"])
 
             return SensorReading(
                 key: key,
                 value: numericValue,
-                valid: valid && !expired,
+                valid: valid,
                 received: received,
                 unit: unit,
-                ageMs: age.flatMap { Int(exactly: $0.rounded()) }
+                ageMs: age,
+                maxAgeMs: maxAge,
+                expired: (age ?? 0) > (maxAge ?? Int.max),
+                invalidTiming: invalidTiming
             )
         }
 
@@ -566,13 +574,18 @@ final class SensorAPIClient: Sendable {
         endpoints: [SensorEndpoint],
         index: Int,
         host: String,
+        lastResponse: FetchOutcome? = nil,
         completion: @escaping @Sendable (FetchOutcome) -> Void
     ) {
         let endpoint = endpoints[index]
         execute(fetchID: fetchID, endpoint: endpoint, host: host) { [weak self] outcome, shouldFallback in
             guard let self = self else { return }
             if shouldFallback && index + 1 < endpoints.count {
-                self.executeChain(fetchID: fetchID, endpoints: endpoints, index: index + 1, host: host, completion: completion)
+                self.executeChain(fetchID: fetchID, endpoints: endpoints, index: index + 1, host: host,
+                                  lastResponse: outcome, completion: completion)
+            } else if case .failure = outcome, let lastResponse {
+                // 回退链中已有 HTTP 响应时，不能因最后一个接口超时而触发设备断线提醒。
+                self.finishFetch(fetchID: fetchID, host: host, endpoint: endpoint, outcome: lastResponse, completion: completion)
             } else {
                 self.finishFetch(fetchID: fetchID, host: host, endpoint: endpoint, outcome: outcome, completion: completion)
             }
@@ -608,7 +621,7 @@ final class SensorAPIClient: Sendable {
         }
 
         let handleResponse: @Sendable (Data?, URLResponse?, Error?) -> Void = { data, response, error in
-            if let error = error as NSError? {
+            if let error = error as NSError?, !(response is HTTPURLResponse) {
                 let reason: String
                 switch error.code {
                 case NSURLErrorTimedOut:
@@ -630,18 +643,28 @@ final class SensorAPIClient: Sendable {
             }
 
             let status = httpResponse.statusCode
+            // 设备能响应 HTTP 却不支持接口时，保留有限的诊断文本，避免持有整份网页。
+            func unsupported(_ reason: String) -> FetchOutcome {
+                let body = data.flatMap { String(data: $0.prefix(4096), encoding: .utf8) } ?? ""
+                return .unmatched(endpoint: "\(endpoint.rawValue) · \(reason)", rawJSON: body)
+            }
             if status == 401 || status == 403 {
                 completion(.authRequired(statusCode: status, endpoint: endpoint.rawValue), false)
                 return
             }
 
+            if error != nil {
+                completion(unsupported("HTTP \(status) · 响应不完整"), false)
+                return
+            }
+
             if status == 404 || status == 405 || status == 415 {
-                completion(.failure(reason: "接口不匹配（HTTP \(status)）"), true)
+                completion(unsupported("HTTP \(status)"), true)
                 return
             }
 
             guard (200...299).contains(status), let data = data, !data.isEmpty else {
-                completion(.failure(reason: "HTTP \(status)"), false)
+                completion(unsupported("HTTP \(status)"), false)
                 return
             }
 
@@ -651,7 +674,7 @@ final class SensorAPIClient: Sendable {
             case .unmatched(let rawJSON):
                 completion(.unmatched(endpoint: endpoint.rawValue, rawJSON: rawJSON), false)
             case .invalidJSON:
-                completion(.failure(reason: "响应无法解析（非有效 JSON/MessagePack）"), true)
+                completion(unsupported("HTTP \(status) · 响应无法解析"), true)
             }
         }
 

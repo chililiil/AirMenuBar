@@ -27,10 +27,15 @@ if CommandLine.arguments.contains("--benchmark") {
 run("JSON / MessagePack", testParser)
 run("设置与扫描填充", testSettings)
 run("监控和通知", testMonitor)
+run("智能提醒", testSmartAlerts)
+run("新鲜度与提醒输入", testFreshness)
 run("地址与趋势", testModels)
 run("低写入历史与导出", testHistory)
 run("菜单栏", testStatus)
 run("网络会话（内存模拟）", testNetwork)
-if CommandLine.arguments.contains("--ui") { run("AppKit 离屏界面", testInterface) }
+if CommandLine.arguments.contains("--ui") {
+    run("AppKit 离屏界面", testInterface)
+    run("启动与提醒界面", testSettingsInterface)
+}
 print("合计 \(checks) 项，\(failures) 项失败")
 if failures > 0 { exit(1) }

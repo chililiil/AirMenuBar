@@ -86,16 +86,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private var metricCheckboxes: [(MetricKey, NSButton)] = []
     private let barPreviewLabel = NSTextField(wrappingLabelWithString: "")
 
-    private let alertToggle = NSButton(checkboxWithTitle: "开启 CO₂ 超标系统通知（默认关闭）", target: nil, action: nil)
-    private let thresholdField = NSTextField()
-    private let notifStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private let pageSelector = NSSegmentedControl(labels: ["设备与显示", "智能提醒"], trackingMode: .selectOne, target: nil, action: nil)
+    private let general = NSStackView()
+    private let alerts = AlertSettingsView()
+    private let login: LoginItemView
+    private var notifStatusLabel: NSTextField { alerts.notificationStatus }
     private let validationLabel = NSTextField(labelWithString: "")
     private var notificationRequestID = UUID()
 
-    init(controller: MonitorController) {
+    init(controller: MonitorController, loginService: any LoginItemManaging = BetaLoginItem()) {
         self.controller = controller
+        login = LoginItemView(service: loginService)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 472, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 472, height: 560),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -132,6 +135,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         window?.makeKeyAndOrderFront(nil)
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        login.reload(keepingEdits: true)
+    }
+
+    @objc private func changePage() {
+        showPage(pageSelector.selectedSegment)
+    }
+
+    private func showPage(_ index: Int) {
+        pageSelector.selectedSegment = index
+        general.isHidden = index != 0
+        alerts.isHidden = index != 1
+        validationLabel.stringValue = ""
+    }
+
     func windowWillClose(_ notification: Notification) {
         stopScanIfRunning()
         notificationRequestID = UUID()
@@ -153,19 +171,32 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         glassRoot.contentView = innerContainer
         window.contentView = glassRoot
 
-        let rootStack = NSStackView()
+        let rootStack = general
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
         rootStack.spacing = 9
-        rootStack.translatesAutoresizingMaskIntoConstraints = false
-        innerContainer.addSubview(rootStack)
-
+        pageSelector.target = self
+        pageSelector.action = #selector(changePage)
+        pageSelector.segmentDistribution = .fillEqually
+        pageSelector.setAccessibilityLabel("设置分类")
+        alerts.testNotification = { [weak self] in self?.handleTestNotification() }
+        alerts.onEdit = { [weak self] in self?.validationLabel.stringValue = "" }
+        pageSelector.translatesAutoresizingMaskIntoConstraints = false
+        innerContainer.addSubview(pageSelector)
         NSLayoutConstraint.activate([
-            rootStack.topAnchor.constraint(equalTo: innerContainer.topAnchor, constant: 38),
-            rootStack.leadingAnchor.constraint(equalTo: innerContainer.leadingAnchor, constant: 20),
-            rootStack.trailingAnchor.constraint(equalTo: innerContainer.trailingAnchor, constant: -20),
-            rootStack.bottomAnchor.constraint(equalTo: innerContainer.bottomAnchor, constant: -16)
+            pageSelector.topAnchor.constraint(equalTo: innerContainer.topAnchor, constant: 37),
+            pageSelector.centerXAnchor.constraint(equalTo: innerContainer.centerXAnchor),
+            pageSelector.widthAnchor.constraint(equalToConstant: 260)
         ])
+        for page in [general, alerts] {
+            page.translatesAutoresizingMaskIntoConstraints = false
+            innerContainer.addSubview(page)
+            NSLayoutConstraint.activate([
+                page.topAnchor.constraint(equalTo: pageSelector.bottomAnchor, constant: 16),
+                page.leadingAnchor.constraint(equalTo: innerContainer.leadingAnchor, constant: 20),
+                page.trailingAnchor.constraint(equalTo: innerContainer.trailingAnchor, constant: -20)
+            ])
+        }
 
         // 1. 传感器 1
         rootStack.addArrangedSubview(makeSectionLabel("设备连接（可粘贴局域网设备的 HTTP 地址）"))
@@ -356,47 +387,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
         rootStack.addArrangedSubview(makeSeparator())
 
-        // 4. CO₂ 超标通知（默认关闭）
-        rootStack.addArrangedSubview(makeSectionLabel("CO₂ 超标提醒（冷却 20 分钟，回落 100 ppm 后重置）"))
+        rootStack.addArrangedSubview(login)
+        login.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
-        alertToggle.target = self
-        alertToggle.action = #selector(handleAlertToggleChanged)
-        rootStack.addArrangedSubview(alertToggle)
-
-        let thresholdRow = NSStackView()
-        thresholdRow.orientation = .horizontal
-        thresholdRow.alignment = .centerY
-        thresholdRow.spacing = 8
-
-        let thresholdLbl = NSTextField(labelWithString: "触发阈值（ppm）：")
-        thresholdLbl.font = NSFont.systemFont(ofSize: 12)
-
-        thresholdField.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
-        thresholdField.delegate = self
-        thresholdField.alignment = .right
-        thresholdField.widthAnchor.constraint(equalToConstant: 72).isActive = true
-
-        let testNotifBtn = NSButton(title: "测试通知", target: self, action: #selector(handleTestNotification))
-        testNotifBtn.bezelStyle = .rounded
-        testNotifBtn.controlSize = .small
-
-        thresholdRow.addArrangedSubview(thresholdLbl)
-        thresholdRow.addArrangedSubview(thresholdField)
-        thresholdRow.addArrangedSubview(testNotifBtn)
-        rootStack.addArrangedSubview(thresholdRow)
-
-        notifStatusLabel.font = NSFont.systemFont(ofSize: 10.5)
-        notifStatusLabel.textColor = .secondaryLabelColor
-        rootStack.addArrangedSubview(notifStatusLabel)
-        notifStatusLabel.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
-
-        // 5. 底部按钮
-        // 扫描状态和选择器会动态展开。预留的高度放在底部，避免把预览挤离指标。
-        let flexibleSpace = NSView()
-        flexibleSpace.setContentHuggingPriority(.defaultLow, for: .vertical)
-        rootStack.addArrangedSubview(flexibleSpace)
-        flexibleSpace.heightAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
-
+        // 两页共用一份草稿，取消不会注册登录项或启用提醒。
         let btnRow = NSStackView()
         btnRow.orientation = .horizontal
         btnRow.distribution = .fill
@@ -418,8 +412,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         btnRow.addArrangedSubview(validationLabel)
         btnRow.addArrangedSubview(cancelBtn)
         btnRow.addArrangedSubview(saveBtn)
-        rootStack.addArrangedSubview(btnRow)
-        btnRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+        innerContainer.addSubview(btnRow)
+        NSLayoutConstraint.activate([
+            btnRow.leadingAnchor.constraint(equalTo: rootStack.leadingAnchor),
+            btnRow.trailingAnchor.constraint(equalTo: rootStack.trailingAnchor),
+            btnRow.bottomAnchor.constraint(equalTo: innerContainer.bottomAnchor, constant: -16),
+            btnRow.topAnchor.constraint(greaterThanOrEqualTo: general.bottomAnchor, constant: 10),
+            btnRow.topAnchor.constraint(greaterThanOrEqualTo: alerts.bottomAnchor, constant: 10)
+        ])
     }
 
     private func makeSectionLabel(_ text: String) -> NSTextField {
@@ -460,9 +461,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             cb.state = selectedSet.contains(key) ? .on : .off
         }
 
-        alertToggle.state = s.co2AlertEnabled ? .on : .off
-        thresholdField.stringValue = String(s.co2AlertThreshold)
-        thresholdField.isEnabled = s.co2AlertEnabled
+        alerts.load(s)
+        login.reload()
+        showPage(0)
         notifStatusLabel.stringValue = "通知状态：\(controller.notificationStatusText)"
         updateBarPreview()
     }
@@ -665,11 +666,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         updateBarPreview()
     }
 
-    @objc private func handleAlertToggleChanged() {
-        validationLabel.stringValue = ""
-        thresholdField.isEnabled = (alertToggle.state == .on)
-    }
-
     @objc private func handleTestNotification() {
         notifStatusLabel.stringValue = "通知状态：正在测试投递…"
         let requestID = UUID()
@@ -685,7 +681,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     private func showError(_ message: String, in field: NSTextField) {
+        showPage(field.isDescendant(of: alerts) ? 1 : 0)
         validationLabel.stringValue = message
+        validationLabel.toolTip = message
         field.selectText(nil)
     }
 
@@ -710,15 +708,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             showError("轮询间隔应为 5–300 秒。", in: intervalField)
             return
         }
-        let threshold = SettingsForm.threshold(thresholdField.stringValue)
-        if alertToggle.state == .on && threshold == nil {
-            showError("CO₂ 阈值应为 600–5000 之间的整数。", in: thresholdField)
-            return
-        }
         let cleanedPrimaryLabel = AppSettings.cleanLabel(primaryLabelField.stringValue, fallback: AppSettings.defaultPrimaryLabel)
         let cleanedSecondaryLabel = AppSettings.cleanLabel(secondaryLabelField.stringValue, fallback: AppSettings.defaultSecondaryLabel)
 
-        let newSettings = AppSettings(
+        var newSettings = AppSettings(
             deviceHost: cleanedHost,
             primaryLabel: cleanedPrimaryLabel,
             dualSensorEnabled: fields.dual,
@@ -727,10 +720,30 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             dualStatusBarMode: selectedDualModeFromUI(),
             pollInterval: interval,
             statusBarMetrics: selectedMetricsFromUI(),
-            co2AlertEnabled: alertToggle.state == .on,
-            co2AlertThreshold: threshold ?? controller.settings.co2AlertThreshold
+            co2AlertEnabled: controller.settings.co2AlertEnabled,
+            co2AlertThreshold: controller.settings.co2AlertThreshold,
+            smartAlerts: controller.settings.smartAlerts
         )
-        controller.updateSettings(newSettings)
+        if let (message, field) = alerts.validate(into: &newSettings) {
+            showError(message, in: field)
+            return
+        }
+        let needsApproval: Bool
+        do {
+            needsApproval = try login.applyIfNeeded()
+        } catch {
+            showPage(0)
+            validationLabel.stringValue = "登录项操作失败，请检查系统设置。"
+            validationLabel.toolTip = error.localizedDescription
+            return
+        }
+        if newSettings != controller.settings { controller.updateSettings(newSettings) }
+        if needsApproval {
+            showPage(0)
+            validationLabel.stringValue = "已保存，请在登录项设置中允许启动。"
+            validationLabel.toolTip = validationLabel.stringValue
+            return
+        }
         window?.close()
     }
 }

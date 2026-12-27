@@ -31,8 +31,9 @@ func testParser() {
           "JSON 浮点数 0.0 和 1.0 都是读数")
     check(wrapped?.reading(for: .pm25)?.ageMs == 1 && wrapped?.co2WarmupRemaining == 1,
           "保留数值为 1 的时间元数据")
-    check(wrapped?.usableValue(for: .temperature) == -2.5 && wrapped?.usableValue(for: .co2) == 450,
-          "兼容旧固件的别名、负温度和字符串读数")
+    check(wrapped?.usableValue(for: .temperature) == -2.5 && wrapped?.reading(for: .co2)?.value == 450,
+          "兼容旧固件的别名、负温度和字符串原始读数")
+    check(wrapped?.usableValue(for: .co2) == nil, "预热时保留原始响应，排除 CO₂ 读数")
     check(wrapped?.usableValue(for: .formaldehyde) == 0, "明确有效的零甲醛读数应保留")
 
     for code in [#""ok""#, #""success""#, "0", "200", #""200""#] {

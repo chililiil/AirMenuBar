@@ -40,6 +40,14 @@ struct HistoryBucket: Sendable {
     }
 }
 
+/// 每个实际完成的请求链只计一次。失败的轮询不产生测量点，也不单独触发持久化。
+struct PollCount: Sendable {
+    let device: Data
+    let start: Int
+    var attempts = 0
+    var valid = 0
+}
+
 // 整页替换一个小时。头 16 字节，最多 34 个 118 字节的分桶，末尾 16 字节校验。
 // 每列 UInt16 有效样本数和三个 Float32（均值、最小值、最大值），全为小端序。
 struct HistoryHour: Sendable {
@@ -49,6 +57,18 @@ struct HistoryHour: Sendable {
     static let maxRows = 34
     let number: Int
     var buckets: [HistoryBucket] = []
+    private(set) var polls: [PollCount] = []
+
+    mutating func countPoll(device: Data, second: Int, valid: Bool) {
+        let start = second / 300 * 300
+        if let index = polls.lastIndex(where: { $0.start == start && $0.device == device }) {
+            guard polls[index].attempts < Int(UInt16.max) else { return }
+            polls[index].attempts += 1
+            if valid { polls[index].valid += 1 }
+        } else if polls.count < Self.maxRows {
+            polls.append(PollCount(device: device, start: start, attempts: 1, valid: valid ? 1 : 0))
+        }
+    }
 
     static func offset(_ number: Int) -> UInt64 {
         UInt64(number % capacity * byteCount)
@@ -113,6 +133,18 @@ struct HistoryHour: Sendable {
                 put(Float(column.high).bitPattern)
             }
         }
+        // 可选的计数表放在 v1 的零填充区。旧版页没有该表，不能从读数推测轮询次数。
+        // 两台设备整小时最多 24 行。极端频繁换机且空间不足时优先保存原有测量数据。
+        if !polls.isEmpty, data.count + 4 + polls.count * 21 <= Self.byteCount - 16 {
+            data.append(contentsOf: "PC1".utf8)
+            put(UInt8(polls.count))
+            for row in polls {
+                data.append(row.device)
+                put(UInt8((row.start % 3600) / 300))
+                put(UInt16(row.attempts))
+                put(UInt16(row.valid))
+            }
+        }
         data.count = Self.byteCount - 16
         let digest = SHA256.hash(data: data)
         data.append(contentsOf: digest.prefix(16))
@@ -150,6 +182,21 @@ struct HistoryHour: Sendable {
                     bucket.columns[i] = HistoryStats(count: n, mean: mean, low: low, high: high)
                 }
                 hour.buckets.append(bucket)
+            }
+            if raw[cursor..<(cursor + 3)].elementsEqual("PC1".utf8) {
+                cursor += 3
+                let records = Int(read(UInt8.self))
+                guard records <= maxRows, cursor + records * 21 <= byteCount - 16 else { return nil }
+                hour.polls.reserveCapacity(records)
+                for _ in 0..<records {
+                    let device = Data(raw[cursor..<(cursor + 16)])
+                    cursor += 16
+                    let offset = Int(read(UInt8.self))
+                    let attempts = Int(read(UInt16.self))
+                    let valid = Int(read(UInt16.self))
+                    guard offset < 12, attempts > 0, valid <= attempts else { return nil }
+                    hour.polls.append(PollCount(device: device, start: number * 3600 + offset * 300, attempts: attempts, valid: valid))
+                }
             }
             return hour
         }
@@ -195,12 +242,16 @@ final class HistoryArchive {
     }
 
     func record(_ sample: HistorySample, host: String, slot: SensorSlot) {
-        guard enabled, !host.isEmpty, sample.timestamp >= retryAfter,
-              let seconds = Int(exactly: sample.timestamp.timeIntervalSince1970.rounded(.down)),
+        recordPoll(sample, at: sample.timestamp, host: host, slot: slot)
+    }
+
+    func recordPoll(_ sample: HistorySample?, at date: Date, host: String, slot: SensorSlot) {
+        guard enabled, !host.isEmpty, date >= retryAfter,
+              let seconds = Int(exactly: date.timeIntervalSince1970.rounded(.down)),
               seconds >= 0 else { return }
         let number = seconds / 3600
         if current?.number != number {
-            rotateIfNeeded(at: sample.timestamp)
+            rotateIfNeeded(at: date)
             guard current == nil else { return }
             do {
                 if let file = try HistoryHour.openFile(fileURL) {
@@ -210,7 +261,7 @@ final class HistoryArchive {
                 if current == nil { current = HistoryHour(number: number) }
                 warning = nil
             } catch {
-                retryAfter = sample.timestamp.addingTimeInterval(300)
+                retryAfter = date.addingTimeInterval(300)
                 warning = "读取历史失败，5 分钟后重试。\(error.localizedDescription)"
                 return
             }
@@ -218,7 +269,10 @@ final class HistoryArchive {
         if identities[slot]?.host != host {
             identities[slot] = (host, HistoryBucket.deviceID(host))
         }
-        guard let token = identities[slot]?.token, current?.add(sample, device: token) == true else {
+        guard let token = identities[slot]?.token else { return }
+        current?.countPoll(device: token, second: seconds, valid: sample != nil)
+        guard let sample else { return }
+        guard current?.add(sample, device: token) == true else {
             warning = "本小时切换设备次数过多，部分历史未记录。"
             return
         }

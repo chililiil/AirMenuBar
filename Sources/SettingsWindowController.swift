@@ -58,6 +58,7 @@ struct SettingsForm {
 
 final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     var onOpenHistory: (() -> Void)?
+    var onClose: (() -> Void)?
 
     @objc private func handleHistory() {
         onOpenHistory?()
@@ -154,6 +155,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         stopScanIfRunning()
         notificationRequestID = UUID()
         clearScanResults()
+        onClose?()
     }
 
     private func buildUI() {

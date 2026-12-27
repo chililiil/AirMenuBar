@@ -218,14 +218,13 @@ final class MonitorController {
 
                 let now = self.now()
                 let newState: AirMonitorState
+                var sample: HistorySample?
 
                 switch outcome {
                 case .snapshot(let incoming):
                     guard incoming.deviceHost == targetHost else { return }
                     let snapshot = incoming.checkedForMonitoring(at: now, pollInterval: self.settings.pollInterval)
-                    if let sample = self.history(for: slot).append(from: snapshot) {
-                        self.archive?.record(sample, host: snapshot.deviceHost, slot: slot)
-                    }
+                    sample = self.history(for: slot).append(from: snapshot)
                     newState = .connected(snapshot)
                 case .unmatched(let endpoint, let rawJSON):
                     newState = .unmatched(endpoint: endpoint, rawJSON: rawJSON, timestamp: now)
@@ -235,6 +234,7 @@ final class MonitorController {
                     newState = .offline(reason: reason, lastSnapshot: self.state(for: slot).latestSnapshot, timestamp: now)
                 }
 
+                self.archive?.recordPoll(sample, at: sample?.timestamp ?? now, host: targetHost, slot: slot)
                 switch slot {
                 case .primary: self.primaryState = newState
                 case .secondary: self.secondaryState = newState

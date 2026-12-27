@@ -96,15 +96,19 @@ struct HistoryQuery: Sendable {
     let now: Date
 
     private var end: Int { max(0, Int(now.timeIntervalSince1970)) }
-    private var start: Int { (end / 300 + 1 - range.bucketCount) * 300 }
+    var start: Int { (end / 300 + 1 - range.bucketCount) * 300 }
 
     // 每次只读一页。若本小时已有未提交内容，整页使用查询开始时的内存快照，避免重复统计。
-    private func visit(_ receive: (HistoryBucket, SensorSlot) throws -> Void) throws {
-        guard !devices.isEmpty else { return }
+    func visit(during interval: Range<Int>? = nil, polls: ((PollCount, SensorSlot) -> Void)? = nil,
+               _ receive: (HistoryBucket, SensorSlot) throws -> Void) throws {
+        // 日报只需读所选自然日和前一日，且不能突破滚动保留窗口。
+        let lower = max(start, interval?.lowerBound ?? start)
+        let upper = min(end + 1, interval?.upperBound ?? (end + 1))
+        guard !devices.isEmpty, lower < upper, upper > 0 else { return }
         let file = try HistoryHour.openFile(fileURL)
         defer { try? file?.close() }
         if file == nil && pending == nil { return }
-        for number in max(0, start / 3600)...(end / 3600) {
+        for number in max(0, lower / 3600)...((upper - 1) / 3600) {
             try Task.checkCancellation()
             try autoreleasepool {
                 let hour: HistoryHour?
@@ -114,8 +118,13 @@ struct HistoryQuery: Sendable {
                     hour = try file.flatMap { try HistoryHour.read(number, from: $0) }
                 }
                 guard let hour else { return }
+                if let polls, !hour.buckets.isEmpty {
+                    for count in hour.polls where count.start >= lower && count.start + 300 <= upper {
+                        if let slot = devices[count.device] { polls(count, slot) }
+                    }
+                }
                 for row in hour.buckets.sorted(by: { $0.first < $1.first }) {
-                    guard row.start >= start, row.last <= end, let slot = devices[row.device] else { continue }
+                    guard row.start >= lower, row.last < upper, let slot = devices[row.device] else { continue }
                     try receive(row, slot)
                 }
             }

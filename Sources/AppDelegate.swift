@@ -9,6 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var popoverVC: PopoverViewController!
     private var settingsWindowController: SettingsWindowController?
     private var historyWindowController: HistoryWindowController?
+    private var analysisWindowController: AnalysisWindowController?
+    private let ventilationSession = VentilationSession()
     private var expiryTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -44,6 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         updateStatusItemTitle()
         if popover.isShown { popoverVC.renderAll() }
         historyWindowController?.refreshIfNeeded()
+        ventilationSession.update(controller: controller, at: now)
+        analysisWindowController?.refresh()
         scheduleExpiry(after: now)
     }
 
@@ -121,6 +125,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             self?.closePopover()
             self?.openHistory(metric: metric, slot: slot)
         }
+        popoverVC.onOpenAnalysis = { [weak self] in
+            self?.closePopover()
+            self?.openAnalysis()
+        }
         popoverVC.onQuit = {
             NSApp.terminate(nil)
         }
@@ -161,6 +169,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         historyItem.target = self
         menu.addItem(historyItem)
 
+        let analysisItem = NSMenuItem(title: "空气分析", action: nil, keyEquivalent: "")
+        let analysisMenu = NSMenu()
+        for page in AnalysisPage.allCases {
+            var title = page.title + "…"
+            if page == .ventilation, case .running = ventilationSession.state { title = "通风分析（记录中）…" }
+            let item = NSMenuItem(title: title, action: #selector(handleAnalysis(_:)), keyEquivalent: "")
+            item.tag = page.rawValue
+            item.target = self
+            analysisMenu.addItem(item)
+        }
+        analysisItem.submenu = analysisMenu
+        menu.addItem(analysisItem)
+
         let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(handleContextSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -188,12 +209,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         openHistory()
     }
 
+    @objc private func handleAnalysis(_ sender: NSMenuItem) {
+        openAnalysis(AnalysisPage(rawValue: sender.tag))
+    }
+
+    private func openAnalysis(_ page: AnalysisPage? = nil) {
+        guard let archive = controller.archive else { return }
+        if analysisWindowController == nil {
+            let window = AnalysisWindowController(controller: controller, archive: archive, session: ventilationSession)
+            window.onClose = { [weak self] in self?.analysisWindowController = nil }
+            window.onSettings = { [weak self] in self?.openSettingsWindow() }
+            window.onHistory = { [weak self] in self?.openHistory() }
+            analysisWindowController = window
+        }
+        analysisWindowController?.showAndActivate(page)
+    }
+
     private func openHistory(metric: MetricKey? = nil, slot: SensorSlot? = nil) {
         guard let archive = controller.archive else { return }
         if historyWindowController == nil {
             let window = HistoryWindowController(controller: controller, archive: archive)
             window.onClose = { [weak self] in self?.historyWindowController = nil }
-            window.onClear = { [weak self] in self?.refreshUI() }
+            window.onClear = { [weak self] in
+                self?.ventilationSession.reset()
+                self?.analysisWindowController?.refresh(force: true)
+                self?.refreshUI()
+            }
+            window.onStorageChange = { [weak self] in self?.analysisWindowController?.refresh() }
             historyWindowController = window
         }
         historyWindowController?.showAndActivate(metric: metric, slot: slot)
@@ -218,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(controller: controller)
             settingsWindowController?.onOpenHistory = { [weak self] in self?.openHistory() }
+            settingsWindowController?.onClose = { [weak self] in self?.settingsWindowController = nil }
         }
         settingsWindowController?.showAndActivate()
     }

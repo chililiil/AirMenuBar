@@ -8,6 +8,7 @@ final class TrendChartView: NSView {
     private var secondaryLegend: String?
     private var highlightedSlot: SensorSlot = .primary
     private var historyRange: HistoryRange?
+    private(set) var guideThreshold: Double?
     private var firstBucket = 0
     private var cursor: Int?
     private var trackingArea: NSTrackingArea?
@@ -23,7 +24,7 @@ final class TrendChartView: NSView {
         primaryLegend: String? = nil,
         secondaryLegend: String? = nil,
         highlightedSlot: SensorSlot = .primary,
-        range: HistoryRange? = nil, firstBucket: Int = 0
+        range: HistoryRange? = nil, firstBucket: Int = 0, threshold: Double? = nil
     ) {
         self.metric = metric
         self.primaryPoints = primaryPoints
@@ -32,6 +33,9 @@ final class TrendChartView: NSView {
         self.secondaryLegend = secondaryLegend
         self.highlightedSlot = highlightedSlot
         historyRange = range
+        guideThreshold = threshold
+        let hint = threshold.map { "图中橙色虚线表示 \(metric.displayName) 阈值 \(metric.formatValue($0)) \(metric.defaultUnit)，只在纵轴范围内显示。" }
+        if toolTip != hint { toolTip = hint }
         self.firstBucket = firstBucket
         cursor = nil
         needsDisplay = true
@@ -133,8 +137,8 @@ final class TrendChartView: NSView {
         }
         ctx.restoreGState()
 
-        if metric == .co2 && 1000 > minVal && 1000 < maxVal {
-            let y = plotRect.minY + CGFloat((1000 - minVal) / span) * plotRect.height
+        if let guideThreshold, guideThreshold > minVal && guideThreshold < maxVal {
+            let y = plotRect.minY + CGFloat((guideThreshold - minVal) / span) * plotRect.height
             ctx.saveGState()
             ctx.setStrokeColor(NSColor.systemOrange.withAlphaComponent(0.75).cgColor)
             ctx.setLineWidth(1.0)

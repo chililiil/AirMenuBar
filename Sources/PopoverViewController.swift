@@ -486,6 +486,7 @@ final class PopoverViewController: NSViewController {
 
     var onOpenSettings: (() -> Void)?
     var onOpenHistory: ((MetricKey, SensorSlot) -> Void)?
+    var onOpenAnalysis: (() -> Void)?
     var onQuit: (() -> Void)?
 
     private var activeSlot: SensorSlot = .primary
@@ -706,8 +707,14 @@ final class PopoverViewController: NSViewController {
         history.bezelStyle = .inline
         history.toolTip = "查看最近 24 小时、7 天或 30 天，导出 CSV 和管理本地记录"
         history.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let chartHeader = NSStackView(views: [chartCaptionLabel, NSView(), history])
+        let analysis = NSButton(title: "分析…", target: self, action: #selector(handleAnalysis))
+        analysis.controlSize = .small
+        analysis.bezelStyle = .inline
+        analysis.toolTip = "每日报告、通风分析和双机差值"
+        analysis.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let chartHeader = NSStackView(views: [chartCaptionLabel, NSView(), history, analysis])
         chartHeader.alignment = .centerY
+        chartHeader.spacing = 5
         mainStack.addArrangedSubview(chartHeader)
         chartHeader.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
@@ -987,6 +994,7 @@ final class PopoverViewController: NSViewController {
 
     private func updateChart() {
         let unit = selectedChartMetric.defaultUnit
+        let threshold = controller.settings.chartThreshold(for: selectedChartMetric)
         if controller.settings.isDualActive {
             let pPts = controller.primaryHistory.points(for: selectedChartMetric)
             let sPts = controller.secondaryHistory.points(for: selectedChartMetric)
@@ -996,12 +1004,13 @@ final class PopoverViewController: NSViewController {
                 secondaryPoints: sPts,
                 primaryLegend: controller.settings.label(for: .primary),
                 secondaryLegend: controller.settings.label(for: .secondary),
-                highlightedSlot: activeSlot
+                highlightedSlot: activeSlot,
+                threshold: threshold
             )
             chartCaptionLabel.stringValue = "\(selectedChartMetric.displayName)（\(unit)）· 近 1 小时（\(pPts.count)/\(sPts.count) 点）"
         } else {
             let pts = controller.primaryHistory.points(for: selectedChartMetric)
-            chartView.update(metric: selectedChartMetric, primaryPoints: pts)
+            chartView.update(metric: selectedChartMetric, primaryPoints: pts, threshold: threshold)
             chartCaptionLabel.stringValue = "\(selectedChartMetric.displayName)（\(unit)）· 近 1 小时趋势（\(pts.count) 点）"
         }
     }
@@ -1028,6 +1037,8 @@ final class PopoverViewController: NSViewController {
     @objc private func handleHistory() {
         onOpenHistory?(selectedChartMetric, activeSlot)
     }
+
+    @objc private func handleAnalysis() { onOpenAnalysis?() }
 
     @objc private func handleCopyJSON() {
         guard let raw = controller.state(for: activeSlot).latestRawJSON, !raw.isEmpty else {

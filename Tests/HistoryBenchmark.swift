@@ -71,6 +71,17 @@ func benchmarkHistory() {
         let report = try query.report()
         let reportMemory = footprint()
         check(report.rowCount == 2 * 30 * 288, "30 天双机历史完整且无重复")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let writes = archive.writeCount
+        for daysAgo in 1...28 {
+            let day = now.addingTimeInterval(Double(-daysAgo * 86400))
+            let daily = try DailyReport(query: query, day: day, slot: daysAgo.isMultiple(of: 2) ? .primary : .secondary,
+                                        threshold: 1200, calendar: calendar)
+            check(daily.completed == 288 && daily.covered == 288 && daily.attempts == 17280 &&
+                  daily.samplingRate == 1 && daily.highCO2Minutes == 0, "完整日报读取 \(daysAgo) 天前的双机按日计数")
+        }
+        check(archive.writeCount == writes, "连续浏览四周日报不会触发保存")
         for slot in SensorSlot.allCases {
             for metric in MetricKey.stored {
                 let series = report.series(for: metric, slot: slot)

@@ -31,11 +31,16 @@ run("智能提醒", testSmartAlerts)
 run("新鲜度与提醒输入", testFreshness)
 run("地址与趋势", testModels)
 run("低写入历史与导出", testHistory)
+run("每日报告", testDailyReport)
+run("通风与双机差值", testVentilation)
 run("菜单栏", testStatus)
 run("网络会话（内存模拟）", testNetwork)
 if CommandLine.arguments.contains("--ui") {
     run("AppKit 离屏界面", testInterface)
     run("启动与提醒界面", testSettingsInterface)
+    run("每日报告界面", testDailyReportInterface)
+    run("通风与双机界面", testAnalysisComparisonsUI)
+    run("分析窗口集成", testAnalysisWindow)
 }
 print("合计 \(checks) 项，\(failures) 项失败")
 if failures > 0 { exit(1) }

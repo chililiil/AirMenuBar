@@ -121,6 +121,16 @@ func testSettingsInterface() {
     """#, host: settings.deviceHost)))
     drainMonitorCallbacks()
     let popover = panel.view
+    let chart = uiComponents(popover, TrendChartView.self).first
+    check(chart?.guideThreshold == 1350, "面板沿用保存的自定义 CO₂ 参考值")
+    if let segment = uiComponents(popover, NSSegmentedControl.self).first(where: { $0.segmentCount >= 6 }) {
+        segment.selectedSegment = 1
+        _ = segment.sendAction(segment.action, to: segment.target)
+        check(chart?.guideThreshold == 28, "切换 PM2.5 曲线时采用该项提醒阈值")
+        segment.selectedSegment = 2
+        _ = segment.sendAction(segment.action, to: segment.target)
+        check(chart?.guideThreshold == nil, "没有规则的指标不沿用上一个参考值")
+    }
     popover.appearance = NSAppearance(named: .aqua)
     verifyNativeView(popover, "数据新鲜度")
     let texts = uiComponents(popover, NSTextField.self).filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.stringValue)

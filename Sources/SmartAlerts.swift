@@ -88,6 +88,13 @@ struct SmartAlertSettings: Equatable, Codable, Sendable {
 }
 
 extension AppSettings {
+    // CO₂ 阈值还用于日报，其他指标仅在开启提醒时显示阈值参考线。
+    func chartThreshold(for metric: MetricKey) -> Double? {
+        guard AlertRule.metrics.contains(metric) else { return nil }
+        let rule = alertRule(for: metric)
+        return metric == .co2 || rule.enabled ? rule.threshold : nil
+    }
+
     var anyAlertEnabled: Bool {
         smartAlerts.offlineEnabled || AlertRule.metrics.contains { alertRule(for: $0).enabled }
     }

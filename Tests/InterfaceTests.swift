@@ -97,6 +97,10 @@ func testInterface() {
     panel.onOpenHistory = { selection = ($0, $1) }
     descendants(view).compactMap { $0 as? NSButton }.first { $0.title == "历史记录…" }?.performClick(nil)
     check(selection?.0 == .temperature && selection?.1 == .primary, "面板历史入口携带当前指标和设备")
+    var openedAnalysis = false
+    panel.onOpenAnalysis = { openedAnalysis = true }
+    descendants(view).compactMap { $0 as? NSButton }.first { $0.title == "分析…" }?.performClick(nil)
+    check(openedAnalysis, "面板分析入口可以打开日报、通风和双机差值")
     monitor.refreshNow()
     primary.respond(.failure(reason: "测试断线"))
     drainMonitorCallbacks()

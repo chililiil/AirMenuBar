@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 final class HistoryWindowController: NSWindowController, NSWindowDelegate {
     var onClose: (() -> Void)?
     var onClear: (() -> Void)?
+    var onStorageChange: (() -> Void)?
     private let controller: MonitorController
     private let archive: HistoryArchive
     private let ranges = NSSegmentedControl(labels: HistoryRange.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
@@ -214,7 +215,8 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
         let dual = settings.isDualActive
         chart.update(metric: metric, primaryPoints: primary?.points ?? [], secondaryPoints: secondary?.points ?? [],
                      primaryLegend: dual ? name(.primary) : nil, secondaryLegend: dual ? name(.secondary) : nil,
-                     highlightedSlot: slot, range: range, firstBucket: report?.start ?? 0)
+                     highlightedSlot: slot, range: range, firstBucket: report?.start ?? 0,
+                     threshold: settings.chartThreshold(for: metric))
         inspect(nil, nil, nil)
         export.isEnabled = exporting == nil && (report?.rowCount ?? 0) > 0
     }
@@ -252,13 +254,14 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
         archive.setEnabled(enabled.state == .on)
         updateStorage()
         reload()
+        onStorageChange?()
     }
 
     @objc private func confirmClear() {
         guard let window, exporting == nil else { return }
         let alert = NSAlert()
         alert.messageText = "清除全部历史记录？"
-        alert.informativeText = "会删除所有设备的本地历史和最近一小时的内存曲线。已导出的 CSV 会保留。此操作无法撤销。"
+        alert.informativeText = "会删除所有设备的本地历史、最近一小时的内存曲线和本次通风记录。已导出的 CSV 会保留。此操作无法撤销。"
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "清除全部").hasDestructiveAction = true
         alert.beginSheetModal(for: window) { [weak self] response in

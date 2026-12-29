@@ -8,7 +8,7 @@ AirMenuBar 是一个独立的 macOS 菜单栏空气质量监控工具，适用�
 
 | 项目 | 保留的正式版 | 开发测试版 |
 | --- | --- | --- |
-| 版本 | 1.0.3 (4) | 1.3.0 (9)，Beta |
+| 版本 | 1.0.3 (4) | 1.3.0 (10)，Beta |
 | 用户应用程序目录 | `~/Applications/AirMenuBar.app` | `~/Applications/AirMenuBar Beta.app` |
 | 应用标识 | `local.airmenubar.app` | `local.airmenubar.app.beta` |
 | 可执行文件 | `AirMenuBar` | `AirMenuBarBeta` |
@@ -85,14 +85,22 @@ AirMenuBar 是一个独立的 macOS 菜单栏空气质量监控工具，适用�
 
 ### 1.3.0 本机验证
 
-- 在同一台 Mac 上，未配置设备、启动完成约 2 秒后读取 `ri_phys_footprint`，1.1.0 为 15.27 MiB，1.3.0 (8) 为 15.42 MiB。这是空闲时的单次观测，无法推算真实连接时的峰值。1.3.0 (9) 更新图标后，应用包占用约 2.23 MiB。
+- 在同一台 Mac 上，未配置设备、启动完成约 2 秒后读取 `ri_phys_footprint`，1.1.0 为 15.27 MiB，1.3.0 (8) 为 15.42 MiB。这是空闲时的单次观测，无法推算真实连接时的峰值。1.3.0 (10) 加入系统分层图标后，应用包占用约 3.28 MiB。
 - 以两台设备、7 项指标、每 5 秒一次模拟 31 天，共 1,071,360 次采样，成功写入 744 页。历史文件逻辑大小和分配大小均为 2,953,216 字节。30 天 CSV 有 17,280 条数据行，本次约 2.72 MiB。
 - 最后一次模拟进程的内存占用在第 1 天、第 31 天、读取月报后、导出后分别约为 3.02、3.06、3.52、4.31 MiB。这些读数包含测试程序和运行库。负载测试加速了时间，连续查询 28 份日报没有增加历史写入。未测量 SSD 的物理写入量。
 - `./test.sh --ui --benchmark` 共 554 项检查通过。已验证签名、启动和正常退出。检测仪、通知授权与投递、登录项注册和审批使用模拟测试。尚未连接实体检测仪，未在真实系统上修改登录项、注销登录或确认通知横幅。
 
+## 原生 Liquid Glass 图标
+
+用 Xcode 附带的 Icon Composer 打开 [AppIcon.icon](Icon/AppIcon.icon)。前景是传感器与短托连成的单片玻璃，两个气流孔直接穿透轮廓。下层网格与渐变底色通过玻璃折射。高光、折射、透光和投影由系统渲染，应用无需持续绘制。设计依据见 Apple 的[应用图标设计指南](https://developer.apple.com/design/human-interface-guidelines/app-icons)和 [Icon Composer 文档](https://developer.apple.com/documentation/xcode/creating-your-app-icon-using-icon-composer)。
+
+macOS 27 及以上支持此折射效果，实际显示随系统外观和图标所在位置变化。macOS 26 可以运行应用，忽略折射设置。文档中的 PNG 只展示默认外观。
+
+构建脚本使用 `actool` 编译 `Assets.car` 和兼容用的 `AppIcon.icns`，并将工具生成的图标信息合入应用的 `Info.plist`。签名后、安装后及打包时会检查图标栈、受光向量和折射参数。资源或工具缺失时停止构建，避免退回手工静态图标。
+
 ## 开发与检查
 
-目标为 Apple Silicon 和 macOS 26 及以上。代码对 macOS 27 的玻璃交互效果做了运行时判断，编译时需使用包含该 API 的 SDK。本轮使用 Command Line Tools，在 macOS 27.3.1、macOS SDK 27.3、Swift 6.4.4 上验证。
+目标为 Apple Silicon 和 macOS 26 及以上。构建需要包含 Icon Composer、`actool` 和 macOS 27 SDK 的完整 Xcode，单独的 Command Line Tools 不足以编译原生分层图标。本轮使用 macOS 27.3.1、Xcode 27.3、macOS SDK 27.3 和 Swift 6.4.4 验证。
 
 首次获取测试版源码可运行 `git clone --branch beta https://github.com/chililiil/AirMenuBar.git`。已有仓库时可先执行 `git fetch origin beta`。在 AirMenuBar 仓库内执行以下命令。如果 Beta 正在运行，先从其带 β 的菜单退出，正式版可以继续运行。
 
@@ -107,7 +115,8 @@ open "$HOME/Applications/AirMenuBar Beta.app"
 - `./test.sh` 编译并运行离线回归。使用本机图形会话时，`./test.sh --ui` 还会测试设置、面板、历史窗口、分析窗口、双机曲线、悬停和缩放。测试使用内存响应、独立偏好域和临时文件，不会扫描局域网。
 - `./test.sh --benchmark` 独立模拟双机每 5 秒采样 31 天，检查循环覆盖、写入次数、全月查询和 CSV。输出的 `phys_footprint` 反映模拟进程在各阶段的内存，未包含真实网络或菜单栏界面。`./test.sh --ui --benchmark` 可一次编译运行全部检查。脚本复用系统编译缓存，退出时删除测试程序和临时数据。
 - `./build.sh` 默认在安装后启动 Beta。`--no-launch` 仅安装。脚本先在临时目录完成编译与签名，核验身份后再原位替换。遇到目标包不匹配、符号链接或 Beta 正在运行时停止。无需复制源码、创建第二个开发分支或给名称追加 Beta。
-- 图标使用 `Icon/AppIcon.icon` 中的渐变底板和玻璃截面图层。16 和 32 像素另用 `Icon/Compact.svg` 减少细节。维护图标时，在仓库根目录执行 `swift Scripts/RenderIcon.swift` 重新生成 PNG 和 ICNS，并用 ImageIO 逐像素核对 10 种规格。常规构建无需运行此脚本。
+- `./Tests/native_icon.sh` 会用 Icon Composer 渲染默认、深色、透明浅色、透明深色、着色浅色、着色深色六种外观。对默认与深色分别开关折射，在 27 代和 26 代渲染下比较像素，使用重复渲染作为对照。此项已接入 `./test.sh --ui`。
+- 可单独运行 `./Scripts/verify_icon.sh "$HOME/Applications/AirMenuBar Beta.app/Contents/Resources/Assets.car"` 复核已安装应用的原生图标。
 - `./package_dmg.sh` 只打包测试版，输出 `AirMenuBar-Beta-arm64.dmg`。源码构建已经安装了 Beta，无需再从 DMG 安装。构建使用本地 ad-hoc 签名，未经公证。
 - **不要在 `main` 或基线提交上运行旧版构建脚本来测试新功能。** 旧脚本会停止并直接写入正式版。查看历史可用 `git diff 51c09d1..beta`。
 

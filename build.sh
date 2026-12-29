@@ -21,6 +21,16 @@ if [[ -L "$BETA_APP" ]] || { [[ -e "$BETA_APP" ]] && ! verify_beta "$BETA_APP"; 
     exit 1
 fi
 
+if ! xcrun --find actool >/dev/null 2>&1 || [[ ! -s "$SCRIPT_DIR/Icon/AppIcon.icon/icon.json" ]]; then
+    echo "原生折射图标需要完整 Xcode 27 或更新版本及 AppIcon.icon，已停止构建，现有应用未改动。" >&2
+    exit 1
+fi
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+if (( ${SDK_VERSION%%.*} < 27 )); then
+    echo "当前 macOS SDK 为 ${SDK_VERSION}，编译折射图标需要 macOS 27 或更新版本的 SDK。" >&2
+    exit 1
+fi
+
 mkdir -p "$INSTALL_ROOT"
 STAGE="$(mktemp -d "${INSTALL_ROOT}/.airmenubar-build.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
@@ -31,25 +41,19 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 PLIST_PATH="$CONTENTS_DIR/Info.plist"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
+echo "==> 编译原生 Liquid Glass 图标（macOS SDK ${SDK_VERSION}）"
+xcrun --sdk macosx actool "$SCRIPT_DIR/Icon/AppIcon.icon" \
+    --compile "$RESOURCES_DIR" --output-format human-readable-text \
+    --notices --warnings --errors --output-partial-info-plist "$STAGE/icon.plist" \
+    --app-icon AppIcon --enable-on-demand-resources NO \
+    --development-region zh_CN --target-device mac \
+    --minimum-deployment-target "$MIN_MACOS" --platform macosx
+
 echo "==> 编译 $APP_NAME $VERSION ($BUILD_NUMBER)"
-swiftc -swift-version 6 -O -target "arm64-apple-macos${MIN_MACOS}" \
+xcrun --sdk macosx swiftc -swift-version 6 -O -target "arm64-apple-macos${MIN_MACOS}" \
     -framework AppKit -framework Foundation -framework UserNotifications \
     "$SCRIPT_DIR"/Sources/*.swift -o "$MACOS_DIR/$EXECUTABLE"
 
-if [[ -d "$SCRIPT_DIR/Icon/AppIcon.icon" ]] && xcrun --find actool >/dev/null 2>&1; then
-    if ! xcrun actool "$SCRIPT_DIR/Icon/AppIcon.icon" \
-        --compile "$RESOURCES_DIR" --output-format human-readable-text \
-        --notices --warnings --errors --output-partial-info-plist "$STAGE/icon.plist" \
-        --app-icon AppIcon --include-all-app-icons --enable-on-demand-resources NO \
-        --development-region zh_CN --target-device mac \
-        --minimum-deployment-target "$MIN_MACOS" --platform macosx; then
-        echo "图标编译失败，将使用项目自带的 icns。" >&2
-        rm -f "$RESOURCES_DIR/AppIcon.icns" "$RESOURCES_DIR/Assets.car"
-    fi
-fi
-if [[ ! -f "$RESOURCES_DIR/AppIcon.icns" ]]; then
-    cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
-fi
 cat > "$PLIST_PATH" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -57,8 +61,6 @@ cat > "$PLIST_PATH" <<PLIST
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>CFBundleExecutable</key><string>${EXECUTABLE}</string>
-    <key>CFBundleIconFile</key><string>AppIcon</string>
-    <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundleName</key><string>${APP_NAME}</string>
@@ -77,10 +79,13 @@ cat > "$PLIST_PATH" <<PLIST
 </plist>
 PLIST
 
+# 与 Xcode 一样使用 actool 生成的图标关联。使用相对路径让带空格的安装目录也能正确合并。
+(cd "$STAGE" && /usr/libexec/PlistBuddy -c 'Merge icon.plist' "$PLIST_PATH")
 plutil -lint "$PLIST_PATH"
 codesign --force --sign - "$APP_BUNDLE"
-verify_beta "$APP_BUNDLE"
+verify_native_beta "$APP_BUNDLE"
 swift "$SCRIPT_DIR/Scripts/InstallBeta.swift" "$APP_BUNDLE" "$BETA_APP"
+verify_native_beta "$BETA_APP"
 echo "==> 已安装 $BETA_APP"
 if [[ "${1:-}" != "--no-launch" ]]; then
     open "$BETA_APP"

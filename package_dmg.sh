@@ -8,12 +8,12 @@ if [[ $# != 0 || "${APP_SOURCE:-$BETA_APP}" != "$BETA_APP" ]]; then
 fi
 
 "$SCRIPT_DIR/build.sh" --no-launch
-verify_beta "$BETA_APP"
+verify_native_beta "$BETA_APP"
 STAGE="$(mktemp -d "${SCRIPT_DIR}/.airmenubar-package.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir "$STAGE/volume"
 ditto "$BETA_APP" "$STAGE/volume/$APP_NAME.app"
-verify_beta "$STAGE/volume/$APP_NAME.app"
+verify_native_beta "$STAGE/volume/$APP_NAME.app"
 ln -s /Applications "$STAGE/volume/Applications"
 cat > "$STAGE/volume/安装说明.txt" <<'HELP'
 AirMenuBar Beta 测试版（Apple Silicon，macOS 26 及以上）

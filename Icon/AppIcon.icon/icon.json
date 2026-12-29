@@ -1,90 +1,47 @@
 {
   "fill": {
-    "automatic-gradient": "srgb:0.43500,0.52500,0.58500,1.00000"
+    "automatic-gradient": "srgb:0.16471,0.60784,0.74510,1.00000"
   },
   "groups": [
     {
-      "name": "Corner Status LEDs",
-      "lighting": "individual",
-      "specular": true,
+      "name": "Glass section",
+      "lighting": "combined",
+      "specular": false,
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.2
+        "opacity": 0.28
       },
       "translucency": {
-        "enabled": true,
-        "value": 0.3
+        "enabled": false,
+        "value": 0
       },
       "layers": [
         {
-          "name": "corner-leds",
-          "image-name": "corner-leds.svg",
-          "glass": true,
-          "opacity": 0.98
+          "name": "Upright sensor and support",
+          "image-name": "section.svg",
+          "glass": false,
+          "opacity": 1
         }
       ]
     },
     {
-      "name": "Diamond Glass Panel",
+      "name": "Mint to cobalt",
       "lighting": "combined",
-      "specular": true,
+      "specular": false,
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.22
+        "opacity": 0
       },
       "translucency": {
-        "enabled": true,
-        "value": 0.72
+        "enabled": false,
+        "value": 0
       },
       "layers": [
         {
-          "name": "glass-face",
-          "image-name": "glass-face.svg",
-          "glass": true,
-          "opacity": 0.88
-        }
-      ],
-      "blur-material": 0.45
-    },
-    {
-      "name": "Crystal Sensor Chassis",
-      "lighting": "combined",
-      "specular": true,
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.26
-      },
-      "translucency": {
-        "enabled": true,
-        "value": 0.68
-      },
-      "layers": [
-        {
-          "name": "diamond-body",
-          "image-name": "diamond-body.svg",
-          "glass": true,
-          "opacity": 0.78
-        }
-      ]
-    },
-    {
-      "name": "Crystal Base Stand",
-      "lighting": "combined",
-      "specular": true,
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.24
-      },
-      "translucency": {
-        "enabled": true,
-        "value": 0.65
-      },
-      "layers": [
-        {
-          "name": "stand",
-          "image-name": "stand.svg",
-          "glass": true,
-          "opacity": 0.74
+          "name": "Lagoon",
+          "image-name": "lagoon.svg",
+          "glass": false,
+          "opacity": 1
         }
       ]
     }

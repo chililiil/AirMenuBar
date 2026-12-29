@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="glass" x1=".48" y1="0" x2=".52" y2="1">
+      <stop stop-color="#F4FFFD" stop-opacity=".80"/>
+      <stop offset=".37" stop-color="#DCFFFB" stop-opacity=".58"/>
+      <stop offset=".60" stop-color="#B3DFEF" stop-opacity=".46"/>
+      <stop offset=".88" stop-color="#BEDBFF" stop-opacity=".34"/>
+      <stop offset="1" stop-color="#D7EAFF" stop-opacity=".46"/>
+    </linearGradient>
+    <linearGradient id="frost" x1=".42" y1=".16" x2=".6" y2="1">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".37" stop-color="#FCFFFF" stop-opacity=".95"/>
+      <stop offset=".78" stop-color="#F6FFFF" stop-opacity=".62"/>
+      <stop offset="1" stop-color="#E1F6FF" stop-opacity=".36"/>
+    </linearGradient>
+    <linearGradient id="edge" x1=".32" y1="0" x2=".68" y2="1">
+      <stop stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset=".48" stop-color="#DFFAFD" stop-opacity=".90"/>
+      <stop offset=".80" stop-color="#FFFFFF" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#E3FCFF" stop-opacity=".92"/>
+    </linearGradient>
+    <linearGradient id="grid" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#164874" stop-opacity="0"/>
+      <stop offset=".16" stop-color="#164874" stop-opacity=".19"/>
+      <stop offset=".67" stop-color="#164874" stop-opacity=".19"/>
+      <stop offset=".9" stop-color="#164874" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#164874" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="slice">
+      <path fill-rule="evenodd" clip-rule="evenodd" d="M451 199 C487 163 537 163 573 199 L825 451 C861 487 861 537 825 573 L580 818 C573 825 575 833 588 836 L685 862 C708 868 704 905 677 900 L532 870 Q512 866 492 870 L347 900 C320 905 316 868 339 862 L436 836 C449 833 451 825 444 818 L199 573 C163 537 163 487 199 451 Z
+        M337 489 H545 C657 489 654 337 553 337 C521 337 496 352 483 375 C467 401 505 424 523 399 C530 390 538 385 551 385 C590 385 590 441 544 441 H337 A24 24 0 0 0 337 489 Z M384 535 A24 24 0 0 0 384 583 H624 C670 583 668 639 631 639 C618 639 610 634 603 625 C585 600 547 623 563 649 C576 672 601 687 633 687 C734 687 737 535 625 535 Z"/>
+    </clipPath>
+  </defs>
+  <g transform="translate(0 -24)">
+    <g clip-path="url(#slice)">
+      <rect x="150" y="145" width="724" height="760" fill="url(#glass)"/>
+      <path d="M150 380H875M150 446H875M150 512H875M150 578H875M150 644H875M150 710H875M150 776H875
+                M248 314V842M314 314V842M380 314V842M446 314V842M512 314V842M578 314V842M644 314V842M710 314V842M776 314V842"
+            stroke="url(#grid)" stroke-width="2" fill="none"/>
+      <path d="M52 118H978V346 C739 292 589 384 454 508 C347 606 226 631 52 585Z" fill="url(#frost)"/>
+      <path d="M52 585 C226 631 347 606 454 508 C589 384 739 292 978 346" stroke="white" stroke-width="2.4" stroke-opacity=".62" fill="none"/>
+      <path d="M451 199 C487 163 537 163 573 199 L825 451 C861 487 861 537 825 573 L580 818 C573 825 575 833 588 836 L685 862 C708 868 704 905 677 900 L532 870 Q512 866 492 870 L347 900 C320 905 316 868 339 862 L436 836 C449 833 451 825 444 818 L199 573 C163 537 163 487 199 451 Z" stroke="#F3FFFF" stroke-opacity=".18" stroke-width="11" fill="none"/>
+    </g>
+    <path d="M451 199 C487 163 537 163 573 199 L825 451 C861 487 861 537 825 573 L580 818 C573 825 575 833 588 836 L685 862 C708 868 704 905 677 900 L532 870 Q512 866 492 870 L347 900 C320 905 316 868 339 862 L436 836 C449 833 451 825 444 818 L199 573 C163 537 163 487 199 451 Z" fill="none" stroke="url(#edge)" stroke-width="3"/>
+    <path d="M337 489 H545 C657 489 654 337 553 337 C521 337 496 352 483 375 C467 401 505 424 523 399 C530 390 538 385 551 385 C590 385 590 441 544 441 H337 A24 24 0 0 0 337 489 Z M384 535 A24 24 0 0 0 384 583 H624 C670 583 668 639 631 639 C618 639 610 634 603 625 C585 600 547 623 563 649 C576 672 601 687 633 687 C734 687 737 535 625 535 Z" fill="none" stroke="#EBFFFD" stroke-width="2.5" stroke-opacity=".82"/>
+  </g>
+</svg>

@@ -7,6 +7,12 @@ final class TrendChartView: NSView {
     private var primaryLegend: String?
     private var secondaryLegend: String?
     private var highlightedSlot: SensorSlot = .primary
+    private var historyRange: HistoryRange?
+    private(set) var guideThreshold: Double?
+    private var firstBucket = 0
+    private var cursor: Int?
+    private var trackingArea: NSTrackingArea?
+    var onInspect: ((Date?, Double?, Double?) -> Void)?
 
     override var isFlipped: Bool { false }
     override var isOpaque: Bool { false }
@@ -17,7 +23,8 @@ final class TrendChartView: NSView {
         secondaryPoints: [(Date, Double)] = [],
         primaryLegend: String? = nil,
         secondaryLegend: String? = nil,
-        highlightedSlot: SensorSlot = .primary
+        highlightedSlot: SensorSlot = .primary,
+        range: HistoryRange? = nil, firstBucket: Int = 0, threshold: Double? = nil
     ) {
         self.metric = metric
         self.primaryPoints = primaryPoints
@@ -25,6 +32,42 @@ final class TrendChartView: NSView {
         self.primaryLegend = primaryLegend
         self.secondaryLegend = secondaryLegend
         self.highlightedSlot = highlightedSlot
+        historyRange = range
+        guideThreshold = threshold
+        let hint = threshold.map { "图中橙色虚线表示 \(metric.displayName) 阈值 \(metric.formatValue($0)) \(metric.defaultUnit)，只在纵轴范围内显示。" }
+        if toolTip != hint { toolTip = hint }
+        self.firstBucket = firstBucket
+        cursor = nil
+        needsDisplay = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        guard onInspect != nil else { return }
+        let tracking = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                      owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+        trackingArea = tracking
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard let range = historyRange, let onInspect, bounds.width > 68,
+              !primaryPoints.isEmpty || !secondaryPoints.isEmpty else { return }
+        let x = convert(event.locationInWindow, from: nil).x
+        let fraction = max(0, min(1, (x - 54) / (bounds.width - 66)))
+        let last = range.bucketCount * 300 / range.step - 1
+        let second = firstBucket + Int((Double(last) * fraction).rounded()) * range.step
+        guard cursor != second else { return }
+        cursor = second
+        let date = Date(timeIntervalSince1970: Double(second))
+        onInspect(date, primaryPoints.first { $0.0 == date }?.1, secondaryPoints.first { $0.0 == date }?.1)
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        cursor = nil
+        onInspect?(nil, nil, nil)
         needsDisplay = true
     }
 
@@ -45,7 +88,7 @@ final class TrendChartView: NSView {
         bgPath.fill()
 
         let hasDualLegend = (primaryLegend != nil && secondaryLegend != nil)
-        let leftPad: CGFloat = 42
+        let leftPad: CGFloat = historyRange == nil ? 42 : 54
         let rightPad: CGFloat = 12
         let topPad: CGFloat = hasDualLegend ? 22 : 14
         let bottomPad: CGFloat = 22
@@ -58,33 +101,13 @@ final class TrendChartView: NSView {
 
         let allPoints = primaryPoints + secondaryPoints
         guard !allPoints.isEmpty else {
-            drawEmptyState(in: bounds, text: "正在采集趋势数据…")
+            drawEmptyState(in: bounds, text: historyRange == nil ? "正在采集趋势数据…" : "所选时段暂无有效记录")
             return
         }
 
-        let values = allPoints.map { $0.1 }
-        var minVal = values.min() ?? 0
-        var maxVal = values.max() ?? 1
-
-        let minSpan: Double
-        switch metric {
-        case .co2: minSpan = 100
-        case .pm25, .pm10: minSpan = 10
-        case .tvoc: minSpan = 50
-        case .temperature, .humidity: minSpan = 2
-        case .formaldehyde: minSpan = 0.02
-        }
-
-        if (maxVal - minVal) < minSpan {
-            let mid = (maxVal + minVal) / 2.0
-            minVal = max(0, mid - minSpan / 2.0)
-            maxVal = minVal + minSpan
-        } else {
-            let pad = (maxVal - minVal) * 0.12
-            minVal = max(0, minVal - pad)
-            maxVal += pad
-        }
-
+        let range = TrendScale.range(metric: metric, values: allPoints.map { $0.1 })
+        let minVal = range.lowerBound
+        let maxVal = range.upperBound
         let span = max(0.0001, maxVal - minVal)
 
         let gridAttrs: [NSAttributedString.Key: Any] = [
@@ -114,8 +137,8 @@ final class TrendChartView: NSView {
         }
         ctx.restoreGState()
 
-        if metric == .co2 && 1000 > minVal && 1000 < maxVal {
-            let y = plotRect.minY + CGFloat((1000 - minVal) / span) * plotRect.height
+        if let guideThreshold, guideThreshold > minVal && guideThreshold < maxVal {
+            let y = plotRect.minY + CGFloat((guideThreshold - minVal) / span) * plotRect.height
             ctx.saveGState()
             ctx.setStrokeColor(NSColor.systemOrange.withAlphaComponent(0.75).cgColor)
             ctx.setLineWidth(1.0)
@@ -126,10 +149,17 @@ final class TrendChartView: NSView {
             ctx.restoreGState()
         }
 
-        let allTimes = allPoints.map { $0.0.timeIntervalSince1970 }
-        let firstTime = allTimes.min() ?? 0
-        let lastTime = allTimes.max() ?? firstTime
-        let timeSpan = max(1.0, lastTime - firstTime)
+        let firstTime: Double
+        let lastTime: Double
+        if let range = historyRange {
+            firstTime = Double(firstBucket)
+            lastTime = firstTime + Double(range.bucketCount * 300 - range.step)
+        } else {
+            let allTimes = allPoints.map { $0.0.timeIntervalSince1970 }
+            firstTime = allTimes.min() ?? 0
+            lastTime = allTimes.max() ?? firstTime
+        }
+        let timeSpan = lastTime > firstTime ? lastTime - firstTime : 1
 
         let primaryColor = primaryStrokeColor(for: metric, latestValue: primaryPoints.last?.1 ?? 0)
         let secondaryColor = NSColor.systemPurple
@@ -154,23 +184,51 @@ final class TrendChartView: NSView {
             drawLegend(ctx: ctx, in: bounds, primaryText: pLabel, primaryColor: primaryColor, secondaryText: sLabel, secondaryColor: secondaryColor)
         }
 
-        let startLabel: String
-        if allPoints.count <= 1 || lastTime <= firstTime {
-            startLabel = "首条样本"
-        } else {
-            let mins = Int((lastTime - firstTime) / 60.0)
-            if mins >= 1 {
-                startLabel = "-\(mins)分钟"
-            } else {
-                startLabel = "-\(Int(lastTime - firstTime))秒"
+        if let range = historyRange {
+            if let cursor {
+                let x = plotRect.minX + (Double(cursor) - firstTime) / timeSpan * plotRect.width
+                ctx.saveGState()
+                ctx.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.5).cgColor)
+                ctx.setLineWidth(1)
+                ctx.move(to: CGPoint(x: x, y: plotRect.minY))
+                ctx.addLine(to: CGPoint(x: x, y: plotRect.maxY))
+                ctx.strokePath()
+                ctx.restoreGState()
             }
+            for i in 0...4 {
+                let group = Int(((timeSpan / Double(range.step)) * Double(i) / 4).rounded())
+                let fraction = Double(group * range.step) / timeSpan
+                let date = Date(timeIntervalSince1970: firstTime + Double(group * range.step))
+                let label = Self.historyFormatter.string(from: date) as NSString
+                let width = label.size(withAttributes: gridAttrs).width
+                let x = min(plotRect.maxX - width, max(plotRect.minX, plotRect.minX + fraction * plotRect.width - width / 2))
+                label.draw(at: NSPoint(x: x, y: 4),
+                           withAttributes: gridAttrs)
+            }
+            return
         }
-        (startLabel as NSString).draw(at: NSPoint(x: plotRect.minX, y: 4), withAttributes: gridAttrs)
-
-        let nowStr = "现在" as NSString
-        let nowSize = nowStr.size(withAttributes: gridAttrs)
-        nowStr.draw(at: NSPoint(x: plotRect.maxX - nowSize.width, y: 4), withAttributes: gridAttrs)
+        // 横轴是首末样本的实际时间，离线和缺测时不能把末次采样写成“现在”。
+        if lastTime - firstTime >= 1 {
+            let start = Self.timeFormatter.string(from: Date(timeIntervalSince1970: firstTime)) as NSString
+            start.draw(at: NSPoint(x: plotRect.minX, y: 4), withAttributes: gridAttrs)
+        }
+        let last = Self.timeFormatter.string(from: Date(timeIntervalSince1970: lastTime))
+        let end = "末次 \(last)" as NSString
+        let endSize = end.size(withAttributes: gridAttrs)
+        end.draw(at: NSPoint(x: plotRect.maxX - endSize.width, y: 4), withAttributes: gridAttrs)
     }
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    static let historyFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
 
     private func drawSeries(
         ctx: CGContext,
@@ -201,6 +259,19 @@ final class TrendChartView: NSView {
             return CGPoint(x: x, y: y)
         }
 
+        // 失联期间不连线。孤立的分段也需要有一个可见的点。
+        var start = 0
+        if let range = historyRange {
+            for i in points.indices.dropFirst() where points[i].0.timeIntervalSince(points[i - 1].0) > Double(range.step) {
+                drawSegment(ctx, cgPoints[start..<i], plotRect, color, dashed, withFill)
+                start = i
+            }
+        }
+        drawSegment(ctx, cgPoints[start...], plotRect, color, dashed, withFill)
+    }
+
+    private func drawSegment(_ ctx: CGContext, _ cgPoints: ArraySlice<CGPoint>, _ plotRect: NSRect,
+                             _ color: NSColor, _ dashed: Bool, _ withFill: Bool) {
         if cgPoints.count >= 2 {
             if withFill {
                 ctx.saveGState()
@@ -233,7 +304,7 @@ final class TrendChartView: NSView {
                 ctx.setLineDash(phase: 0, lengths: [4, 3])
             }
             ctx.beginPath()
-            ctx.move(to: cgPoints[0])
+            ctx.move(to: cgPoints[cgPoints.startIndex])
             for p in cgPoints.dropFirst() {
                 ctx.addLine(to: p)
             }
@@ -297,11 +368,11 @@ final class TrendChartView: NSView {
     private func formatAxisValue(_ value: Double) -> String {
         switch metric {
         case .co2, .pm25, .pm10, .tvoc:
-            return String(Int(value.rounded()))
+            return Int(exactly: value.rounded()).map(String.init) ?? "--"
         case .temperature, .humidity:
             return String(format: "%.1f", value)
         case .formaldehyde:
-            return String(format: "%.2f", value)
+            return String(format: "%.3f", value)
         }
     }
 
@@ -326,5 +397,33 @@ final class TrendChartView: NSView {
             if latestValue >= 0.1 { return .systemRed }
             return .systemPink
         }
+    }
+}
+
+enum TrendScale {
+    static func range(metric: MetricKey, values: [Double]) -> ClosedRange<Double> {
+        var minVal = values.min() ?? 0
+        var maxVal = values.max() ?? 1
+
+        let lowerBound = metric == .temperature || minVal < 0 ? -Double.infinity : 0
+        let minSpan: Double
+        switch metric {
+        case .co2: minSpan = 100
+        case .pm25, .pm10: minSpan = 10
+        case .tvoc: minSpan = 50
+        case .temperature, .humidity: minSpan = 2
+        case .formaldehyde: minSpan = 0.02
+        }
+
+        if (maxVal - minVal) < minSpan {
+            let mid = (maxVal + minVal) / 2.0
+            minVal = max(lowerBound, mid - minSpan / 2.0)
+            maxVal = minVal + minSpan
+        } else {
+            let pad = (maxVal - minVal) * 0.12
+            minVal = max(lowerBound, minVal - pad)
+            maxVal += pad
+        }
+        return minVal...maxVal
     }
 }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 struct DiscoveredSensorDevice: Equatable {
     let ip: String
@@ -20,13 +21,16 @@ struct DiscoveredSensorDevice: Equatable {
     }
 }
 
-final class DeviceScanner {
+final class DeviceScanner: Sendable {
     private let session: URLSession
     private let queue = DispatchQueue(label: "local.airmenubar.scanner", qos: .userInitiated)
-    private let lock = NSLock()
-    private var cancelled = false
+    private let cancelled = Mutex(false)
 
-    init() {
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+            return
+        }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 1.2
         config.timeoutIntervalForResource = 2.0
@@ -38,17 +42,15 @@ final class DeviceScanner {
     }
 
     func cancel() {
-        lock.lock()
-        cancelled = true
-        lock.unlock()
+        cancelled.withLock { $0 = true }
         session.invalidateAndCancel()
     }
 
     func scan(
-        onProgress: @escaping (_ done: Int, _ total: Int) -> Void,
-        completion: @escaping (_ devices: [DiscoveredSensorDevice], _ cancelled: Bool) -> Void
+        targets: [String] = DeviceScanner.localCandidateIPs(),
+        onProgress: @escaping @MainActor @Sendable (_ done: Int, _ total: Int) -> Void,
+        completion: @escaping @MainActor @Sendable (_ devices: [DiscoveredSensorDevice], _ cancelled: Bool) -> Void
     ) {
-        let targets = Self.localCandidateIPs()
         guard !targets.isEmpty else {
             DispatchQueue.main.async { completion([], false) }
             return
@@ -62,27 +64,24 @@ final class DeviceScanner {
             guard let self = self else { return }
             let group = DispatchGroup()
             let semaphore = DispatchSemaphore(value: 24)
-            let resultLock = NSLock()
-            var found: [DiscoveredSensorDevice] = []
-            var done = 0
+            let results = Mutex((found: [DiscoveredSensorDevice](), done: 0))
             let total = targets.count
 
             for ip in targets {
-                self.lock.lock()
-                let isCancelled = self.cancelled
-                self.lock.unlock()
-                if isCancelled { break }
-
                 semaphore.wait()
+                if self.cancelled.withLock({ $0 }) {
+                    // 这次 wait 没有启动任务，不能靠完成回调归还并发槽位。
+                    semaphore.signal()
+                    break
+                }
+
                 group.enter()
                 self.probe(ip: ip) { device in
-                    resultLock.lock()
-                    done += 1
-                    let currentDone = done
-                    if let device = device {
-                        found.append(device)
+                    let currentDone = results.withLock { result in
+                        result.done += 1
+                        if let device { result.found.append(device) }
+                        return result.done
                     }
-                    resultLock.unlock()
 
                     DispatchQueue.main.async {
                         onProgress(currentDone, total)
@@ -94,27 +93,23 @@ final class DeviceScanner {
 
             group.wait()
 
-            self.lock.lock()
-            let wasCancelled = self.cancelled
-            self.lock.unlock()
-
-            let sorted = found.sorted { $0.ip.compare($1.ip, options: .numeric) == .orderedAscending }
+            let wasCancelled = self.cancelled.withLock { $0 }
+            let sorted = results.withLock { $0.found }.sorted { $0.ip.compare($1.ip, options: .numeric) == .orderedAscending }
             DispatchQueue.main.async {
                 completion(sorted, wasCancelled)
             }
         }
     }
 
-    private func probe(ip: String, completion: @escaping (DiscoveredSensorDevice?) -> Void) {
-        let candidates: [SensorEndpoint] = [.commandPost, .commandPostMsgPack, .commandPostXMsgPack]
-        probeChain(ip: ip, endpoints: candidates, index: 0, completion: completion)
+    private func probe(ip: String, completion: @escaping @Sendable (DiscoveredSensorDevice?) -> Void) {
+        probeChain(ip: ip, endpoints: SensorEndpoint.allCases, index: 0, completion: completion)
     }
 
     private func probeChain(
         ip: String,
         endpoints: [SensorEndpoint],
         index: Int,
-        completion: @escaping (DiscoveredSensorDevice?) -> Void
+        completion: @escaping @Sendable (DiscoveredSensorDevice?) -> Void
     ) {
         guard index < endpoints.count,
               let req = endpoints[index].buildRequest(host: ip) else {
@@ -123,7 +118,8 @@ final class DeviceScanner {
         }
 
         let endpoint = endpoints[index]
-        let task = session.dataTask(with: req) { [weak self] data, response, error in
+        // 初次和协议回退都必须在锁内确认会话仍有效，再创建任务。
+        let handleResponse: @Sendable (Data?, URLResponse?, Error?) -> Void = { [weak self] data, response, error in
             guard error == nil, let http = response as? HTTPURLResponse else {
                 completion(nil)
                 return
@@ -152,13 +148,17 @@ final class DeviceScanner {
             let device = DiscoveredSensorDevice(
                 ip: ip,
                 name: snap.deviceName ?? "Air Sensor",
-                model: snap.hardwareModel ?? "BRY88AX151K",
-                co2: snap.usableValue(for: .co2).map { Int($0.rounded()) },
-                pm25: snap.usableValue(for: .pm25).map { Int($0.rounded()) }
+                model: snap.hardwareModel ?? "未知型号",
+                co2: snap.usableValue(for: .co2).flatMap { Int(exactly: $0.rounded()) },
+                pm25: snap.usableValue(for: .pm25).flatMap { Int(exactly: $0.rounded()) }
             )
             completion(device)
         }
-        task.resume()
+        let task = cancelled.withLock { stopped -> URLSessionDataTask? in
+            guard !stopped else { return nil }
+            return session.dataTask(with: req, completionHandler: handleResponse)
+        }
+        if let task { task.resume() } else { completion(nil) }
     }
 
     /// 枚举本机活跃 IPv4 网段（iPhone 热点 /28、安卓热点与家用路由器 /24；大于 /24 时收敛到本机所在 /24）
@@ -182,7 +182,7 @@ final class DeviceScanner {
             }
 
             let flags = Int32(iface.ifa_flags)
-            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+            guard (flags & IFF_UP) != 0, (flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) == 0 else { continue }
 
             let ipU32 = UInt32(bigEndian: addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
                 $0.pointee.sin_addr.s_addr
@@ -192,7 +192,7 @@ final class DeviceScanner {
             })
 
             let selfIP = formatIPv4(ipU32)
-            if selfIP.hasPrefix("127.") || selfIP.hasPrefix("169.254.") { continue }
+            guard isPrivateIPv4(ipU32) else { continue }
             selfIPs.insert(selfIP)
 
             for host in hostRange(ip: ipU32, mask: maskU32) {
@@ -204,10 +204,17 @@ final class DeviceScanner {
         return candidates.sorted { $0.compare($1, options: .numeric) == .orderedAscending }
     }
 
+    // 自动发现仅限私有 IPv4 网段，避免从公网或点对点接口发出探测。
+    static func isPrivateIPv4(_ ip: UInt32) -> Bool {
+        (ip & 0xFF00_0000) == 0x0A00_0000 ||
+        (ip & 0xFFF0_0000) == 0xAC10_0000 ||
+        (ip & 0xFFFF_0000) == 0xC0A8_0000
+    }
+
     static func hostRange(ip: UInt32, mask: UInt32) -> [UInt32] {
         let net = ip & mask
         let bcast = net | (~mask)
-        guard bcast > net + 1 else { return [] }
+        guard bcast - net > 1 else { return [] }
 
         let totalHosts = bcast - net - 1
         let startIP: UInt32

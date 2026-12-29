@@ -2,97 +2,32 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_NAME="AirMenuBar"
-BUNDLE_ID="local.airmenubar.app"
-MIN_MACOS="26.0"
-TARGET_TRIPLE="arm64-apple-macos${MIN_MACOS}"
+source "${SCRIPT_DIR}/Scripts/release.sh"
 
-INSTALL_DIR="${INSTALL_DIR:-${HOME}/Applications}"
-APP_BUNDLE="${INSTALL_DIR}/${APP_NAME}.app"
-CONTENTS_DIR="${APP_BUNDLE}/Contents"
-MACOS_DIR="${CONTENTS_DIR}/MacOS"
-RESOURCES_DIR="${CONTENTS_DIR}/Resources"
-BINARY_PATH="${MACOS_DIR}/${APP_NAME}"
-PLIST_PATH="${CONTENTS_DIR}/Info.plist"
-
-NO_LAUNCH=0
-if [[ "${1:-}" == "--no-launch" ]]; then
-    NO_LAUNCH=1
+if (( $# > 1 )) || [[ $# == 1 && "$1" != "--no-launch" ]]; then
+    echo "用法：./build.sh [--no-launch]" >&2
+    exit 2
+fi
+if [[ "${INSTALL_DIR:-$INSTALL_ROOT}" != "$INSTALL_ROOT" ]]; then
+    echo "正式版固定安装到 ${INSTALLED_APP}，不接受自定义安装目录。" >&2
+    exit 2
+fi
+if [[ -e "/Applications/$APP_NAME.app" && ! "/Applications/$APP_NAME.app" -ef "$INSTALLED_APP" ]]; then
+    echo "系统应用程序目录已有 $APP_NAME.app，已停止安装以免生成第二份应用。" >&2
+    exit 1
+fi
+if [[ -L "$INSTALLED_APP" ]] || { [[ -e "$INSTALLED_APP" ]] && ! verify_identity "$INSTALLED_APP"; }; then
+    echo "目标并非可验证的 AirMenuBar，拒绝覆盖。" >&2
+    exit 1
 fi
 
-echo "==> 1. 停止旧进程（如有）..."
-pkill -x "${APP_NAME}" 2>/dev/null || true
-
-echo "==> 2. 准备应用包目录：${APP_BUNDLE}"
-mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
-
-echo "==> 3. 编译 arm64 Release 二进制（目标 ${TARGET_TRIPLE}）..."
-swiftc \
-    -O \
-    -target "${TARGET_TRIPLE}" \
-    -framework AppKit \
-    -framework Foundation \
-    -framework UserNotifications \
-    "${SCRIPT_DIR}/Sources/Models.swift" \
-    "${SCRIPT_DIR}/Sources/NetworkParser.swift" \
-    "${SCRIPT_DIR}/Sources/DeviceScanner.swift" \
-    "${SCRIPT_DIR}/Sources/MonitorController.swift" \
-    "${SCRIPT_DIR}/Sources/TrendChartView.swift" \
-    "${SCRIPT_DIR}/Sources/PopoverViewController.swift" \
-    "${SCRIPT_DIR}/Sources/SettingsWindowController.swift" \
-    "${SCRIPT_DIR}/Sources/AppDelegate.swift" \
-    "${SCRIPT_DIR}/Sources/main.swift" \
-    -o "${BINARY_PATH}"
-
-echo "==> 4. 生成 Info.plist..."
-cat > "${PLIST_PATH}" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
-    <key>CFBundleExecutable</key>
-    <string>${APP_NAME}</string>
-    <key>CFBundleIdentifier</key>
-    <string>${BUNDLE_ID}</string>
-    <key>CFBundleInfoDictionaryVersion</key>
-    <string>6.0</string>
-    <key>CFBundleName</key>
-    <string>${APP_NAME}</string>
-    <key>CFBundleDisplayName</key>
-    <string>${APP_NAME}</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0.3</string>
-    <key>CFBundleVersion</key>
-    <string>4</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>${MIN_MACOS}</string>
-    <key>LSUIElement</key>
-    <true/>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
-    </dict>
-</dict>
-</plist>
-EOF
-
-echo "==> 5. 校验 Info.plist..."
-plutil -lint "${PLIST_PATH}"
-
-echo "==> 6. 执行 ad-hoc 签名并校验..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
-codesign --verify --deep --strict "${APP_BUNDLE}"
-
-echo "==> 构建完成：${APP_BUNDLE}"
-
-if [[ "${NO_LAUNCH}" -eq 0 ]]; then
-    echo "==> 7. 启动 ${APP_NAME}.app..."
-    open "${APP_BUNDLE}"
+mkdir -p "$INSTALL_ROOT"
+STAGE="$(mktemp -d "${INSTALL_ROOT}/.airmenubar-build.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+build_release "$STAGE"
+swift "$SCRIPT_DIR/Scripts/Install.swift" "$STAGE/$APP_NAME.app" "$INSTALLED_APP"
+verify_release "$INSTALLED_APP"
+echo "==> 已安装 $INSTALLED_APP"
+if [[ "${1:-}" != "--no-launch" ]]; then
+    open "$INSTALLED_APP"
 fi

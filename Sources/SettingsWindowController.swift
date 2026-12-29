@@ -1,6 +1,69 @@
 import AppKit
 
-final class SettingsWindowController: NSWindowController, NSWindowDelegate {
+/// 尚未保存的设备地址。扫描结果只补空位，避免改动用户给设备分配的名称与位置。
+struct SettingsForm {
+    var primary: String
+    var secondary: String
+    let dual: Bool
+
+    var primaryHost: String? { AppSettings.validatedHost(primary) }
+    var secondaryHost: String? { AppSettings.validatedHost(secondary) }
+
+    mutating func fillEmptyHosts(from addresses: [String]) {
+        let candidates = addresses.compactMap(AppSettings.validatedHost)
+        let reserved = dual ? secondaryHost : nil
+        if primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let first = candidates.first(where: { $0 != reserved }) {
+            primary = first
+        }
+        let selected = primaryHost
+        if dual, secondary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let second = candidates.first(where: { $0 != selected }) {
+            secondary = second
+        }
+    }
+
+    mutating func select(_ address: String, for slot: SensorSlot) -> Bool {
+        guard let host = AppSettings.validatedHost(address) else { return false }
+        switch slot {
+        case .primary:
+            guard !dual || host != secondaryHost else { return false }
+            primary = host
+        case .secondary:
+            guard dual, host != primaryHost else { return false }
+            secondary = host
+        }
+        return true
+    }
+
+    static func pollInterval(_ text: String) -> TimeInterval? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.allSatisfy({ $0.isNumber || $0 == "." }),
+              let seconds = TimeInterval(value), seconds.isFinite,
+              (AppSettings.minPollInterval...AppSettings.maxPollInterval).contains(seconds) else { return nil }
+        return seconds
+    }
+
+    static func intervalText(_ seconds: TimeInterval) -> String {
+        if let whole = Int(exactly: seconds) { return String(whole) }
+        return String(seconds)
+    }
+
+    static func threshold(_ text: String) -> Int? {
+        guard let value = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              AppSettings.clampCO2Threshold(value) == value else { return nil }
+        return value
+    }
+}
+
+final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
+    var onOpenHistory: (() -> Void)?
+    var onClose: (() -> Void)?
+
+    @objc private func handleHistory() {
+        onOpenHistory?()
+    }
+
     private let controller: MonitorController
 
     private let primaryLabelField = NSTextField()
@@ -22,21 +85,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let intervalStepper = NSStepper()
 
     private var metricCheckboxes: [(MetricKey, NSButton)] = []
-    private let barPreviewLabel = NSTextField(labelWithString: "")
+    private let barPreviewLabel = NSTextField(wrappingLabelWithString: "")
 
-    private let alertToggle = NSButton(checkboxWithTitle: "开启 CO₂ 超标系统通知（默认关闭）", target: nil, action: nil)
-    private let thresholdField = NSTextField()
-    private let notifStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private let pageSelector = NSSegmentedControl(labels: ["设备与显示", "智能提醒"], trackingMode: .selectOne, target: nil, action: nil)
+    private let general = NSStackView()
+    private let alerts = AlertSettingsView()
+    private let login: LoginItemView
+    private var notifStatusLabel: NSTextField { alerts.notificationStatus }
+    private let validationLabel = NSTextField(labelWithString: "")
+    private var notificationRequestID = UUID()
 
-    init(controller: MonitorController) {
+    init(controller: MonitorController, loginService: any LoginItemManaging = AppLoginItem()) {
         self.controller = controller
+        login = LoginItemView(service: loginService)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 472, height: 600),
+            contentRect: NSRect(x: 0, y: 0, width: 472, height: 560),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        window.title = "AirMenuBar 设置"
+        window.title = "\(AppIdentity.displayName) 设置"
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
@@ -53,18 +121,41 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func showAndActivate() {
-        loadCurrentSettings()
-        controller.refreshNotificationStatus { [weak self] status in
-            self?.notifStatusLabel.stringValue = "通知状态：\(status)"
+        if window?.isVisible != true {
+            loadCurrentSettings()
+            let requestID = UUID()
+            notificationRequestID = requestID
+            controller.refreshNotificationStatus { [weak self] status in
+                guard self?.notificationRequestID == requestID else { return }
+                self?.notifStatusLabel.stringValue = "通知状态：\(status)"
+            }
+            window?.center()
         }
-        window?.center()
         showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        login.reload(keepingEdits: true)
+    }
+
+    @objc private func changePage() {
+        showPage(pageSelector.selectedSegment)
+    }
+
+    private func showPage(_ index: Int) {
+        pageSelector.selectedSegment = index
+        general.isHidden = index != 0
+        alerts.isHidden = index != 1
+        validationLabel.stringValue = ""
     }
 
     func windowWillClose(_ notification: Notification) {
         stopScanIfRunning()
+        notificationRequestID = UUID()
+        clearScanResults()
+        onClose?()
     }
 
     private func buildUI() {
@@ -82,22 +173,35 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         glassRoot.contentView = innerContainer
         window.contentView = glassRoot
 
-        let rootStack = NSStackView()
+        let rootStack = general
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
-        rootStack.spacing = 10
-        rootStack.translatesAutoresizingMaskIntoConstraints = false
-        innerContainer.addSubview(rootStack)
-
+        rootStack.spacing = 9
+        pageSelector.target = self
+        pageSelector.action = #selector(changePage)
+        pageSelector.segmentDistribution = .fillEqually
+        pageSelector.setAccessibilityLabel("设置分类")
+        alerts.testNotification = { [weak self] in self?.handleTestNotification() }
+        alerts.onEdit = { [weak self] in self?.validationLabel.stringValue = "" }
+        pageSelector.translatesAutoresizingMaskIntoConstraints = false
+        innerContainer.addSubview(pageSelector)
         NSLayoutConstraint.activate([
-            rootStack.topAnchor.constraint(equalTo: innerContainer.topAnchor, constant: 38),
-            rootStack.leadingAnchor.constraint(equalTo: innerContainer.leadingAnchor, constant: 20),
-            rootStack.trailingAnchor.constraint(equalTo: innerContainer.trailingAnchor, constant: -20),
-            rootStack.bottomAnchor.constraint(equalTo: innerContainer.bottomAnchor, constant: -16)
+            pageSelector.topAnchor.constraint(equalTo: innerContainer.topAnchor, constant: 37),
+            pageSelector.centerXAnchor.constraint(equalTo: innerContainer.centerXAnchor),
+            pageSelector.widthAnchor.constraint(equalToConstant: 260)
         ])
+        for page in [general, alerts] {
+            page.translatesAutoresizingMaskIntoConstraints = false
+            innerContainer.addSubview(page)
+            NSLayoutConstraint.activate([
+                page.topAnchor.constraint(equalTo: pageSelector.bottomAnchor, constant: 16),
+                page.leadingAnchor.constraint(equalTo: innerContainer.leadingAnchor, constant: 20),
+                page.trailingAnchor.constraint(equalTo: innerContainer.trailingAnchor, constant: -20)
+            ])
+        }
 
         // 1. 传感器 1
-        rootStack.addArrangedSubview(makeSectionLabel("设备连接（支持手机热点与局域网自动清洗 http://）"))
+        rootStack.addArrangedSubview(makeSectionLabel("设备连接（可粘贴局域网设备的 HTTP 地址）"))
 
         let primaryRow = NSStackView()
         primaryRow.orientation = .horizontal
@@ -113,6 +217,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         primaryLabelField.widthAnchor.constraint(equalToConstant: 96).isActive = true
 
         hostField.placeholderString = "IP，例如 192.168.1.100"
+        hostField.delegate = self
         hostField.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
 
         primaryRow.addArrangedSubview(pLbl)
@@ -140,6 +245,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         secondaryLabelField.widthAnchor.constraint(equalToConstant: 96).isActive = true
 
         secondaryHostField.placeholderString = "第二台传感器 IP"
+        secondaryHostField.delegate = self
         secondaryHostField.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
 
         secondaryRow.addArrangedSubview(sLbl)
@@ -184,7 +290,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         scanSpinner.controlSize = .small
         scanSpinner.isDisplayedWhenStopped = false
 
-        let scanHint = NSTextField(labelWithString: "搜到 1 台自动填入 1；开启双机且搜到 2 台自动分别填入")
+        let scanHint = NSTextField(labelWithString: "自动补全空白地址，也可从结果中手动选择")
         scanHint.font = NSFont.systemFont(ofSize: 10.5)
         scanHint.textColor = .secondaryLabelColor
 
@@ -200,6 +306,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         scanStatusLabel.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
         discoveredPicker.controlSize = .small
+        discoveredPicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         discoveredPicker.target = self
         discoveredPicker.action = #selector(handlePickedDeviceChanged)
         discoveredPicker.isHidden = true
@@ -217,6 +324,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         intervalLbl.widthAnchor.constraint(equalToConstant: 96).isActive = true
 
         intervalField.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+        intervalField.delegate = self
         intervalField.alignment = .right
         intervalField.widthAnchor.constraint(equalToConstant: 64).isActive = true
 
@@ -235,6 +343,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         intervalRow.addArrangedSubview(intervalField)
         intervalRow.addArrangedSubview(intervalStepper)
         intervalRow.addArrangedSubview(intervalRangeLbl)
+        let history = NSButton(title: "历史与存储…", target: self, action: #selector(handleHistory))
+        history.controlSize = .small
+        intervalRow.addArrangedSubview(history)
         rootStack.addArrangedSubview(intervalRow)
 
         rootStack.addArrangedSubview(makeSeparator())
@@ -246,6 +357,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         checkboxGrid.orientation = .vertical
         checkboxGrid.alignment = .leading
         checkboxGrid.spacing = 6
+        checkboxGrid.setHuggingPriority(.required, for: .vertical)
 
         let rows: [[MetricKey]] = [
             [.co2, .pm25, .pm10, .tvoc],
@@ -269,61 +381,48 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         barPreviewLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         barPreviewLabel.textColor = .secondaryLabelColor
+        barPreviewLabel.maximumNumberOfLines = 2
+        barPreviewLabel.preferredMaxLayoutWidth = 432
+        barPreviewLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         rootStack.addArrangedSubview(barPreviewLabel)
+        barPreviewLabel.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
         rootStack.addArrangedSubview(makeSeparator())
 
-        // 4. CO₂ 超标通知（默认关闭）
-        rootStack.addArrangedSubview(makeSectionLabel("CO₂ 超标提醒（冷却 20 分钟，回落 100 ppm 后重置）"))
+        rootStack.addArrangedSubview(login)
+        login.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
-        alertToggle.target = self
-        alertToggle.action = #selector(handleAlertToggleChanged)
-        rootStack.addArrangedSubview(alertToggle)
-
-        let thresholdRow = NSStackView()
-        thresholdRow.orientation = .horizontal
-        thresholdRow.alignment = .centerY
-        thresholdRow.spacing = 8
-
-        let thresholdLbl = NSTextField(labelWithString: "触发阈值（ppm）：")
-        thresholdLbl.font = NSFont.systemFont(ofSize: 12)
-
-        thresholdField.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
-        thresholdField.alignment = .right
-        thresholdField.widthAnchor.constraint(equalToConstant: 72).isActive = true
-
-        let testNotifBtn = NSButton(title: "测试通知", target: self, action: #selector(handleTestNotification))
-        testNotifBtn.bezelStyle = .rounded
-        testNotifBtn.controlSize = .small
-
-        thresholdRow.addArrangedSubview(thresholdLbl)
-        thresholdRow.addArrangedSubview(thresholdField)
-        thresholdRow.addArrangedSubview(testNotifBtn)
-        rootStack.addArrangedSubview(thresholdRow)
-
-        notifStatusLabel.font = NSFont.systemFont(ofSize: 10.5)
-        notifStatusLabel.textColor = .secondaryLabelColor
-        rootStack.addArrangedSubview(notifStatusLabel)
-        notifStatusLabel.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
-
-        // 5. 底部按钮
+        // 两页共用一份草稿，取消不会注册登录项或启用提醒。
         let btnRow = NSStackView()
         btnRow.orientation = .horizontal
+        btnRow.distribution = .fill
         btnRow.spacing = 8
 
-        let btnSpacer = NSView()
-        btnSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        validationLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        validationLabel.textColor = .systemRed
+        validationLabel.lineBreakMode = .byTruncatingTail
+        validationLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        validationLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let cancelBtn = HoverPillButton(title: "取消", target: self, action: #selector(handleCancel))
         cancelBtn.keyEquivalent = "\u{1b}"
         let saveBtn = HoverPillButton(title: "保存", target: self, action: #selector(handleSave))
         saveBtn.keyEquivalent = "\r"
+        saveBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        cancelBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        btnRow.addArrangedSubview(btnSpacer)
+        btnRow.addArrangedSubview(validationLabel)
         btnRow.addArrangedSubview(cancelBtn)
         btnRow.addArrangedSubview(saveBtn)
-        rootStack.addArrangedSubview(btnRow)
-        btnRow.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+        innerContainer.addSubview(btnRow)
+        NSLayoutConstraint.activate([
+            btnRow.leadingAnchor.constraint(equalTo: rootStack.leadingAnchor),
+            btnRow.trailingAnchor.constraint(equalTo: rootStack.trailingAnchor),
+            btnRow.bottomAnchor.constraint(equalTo: innerContainer.bottomAnchor, constant: -16),
+            btnRow.topAnchor.constraint(greaterThanOrEqualTo: general.bottomAnchor, constant: 10),
+            btnRow.topAnchor.constraint(greaterThanOrEqualTo: alerts.bottomAnchor, constant: 10)
+        ])
     }
 
     private func makeSectionLabel(_ text: String) -> NSTextField {
@@ -342,6 +441,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func loadCurrentSettings() {
+        validationLabel.stringValue = ""
         let s = controller.settings
         primaryLabelField.stringValue = s.primaryLabel
         hostField.stringValue = s.deviceHost
@@ -354,17 +454,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         }
         updateDualControlsEnabled()
 
-        intervalField.stringValue = String(Int(s.pollInterval))
+        intervalField.stringValue = SettingsForm.intervalText(s.pollInterval)
         intervalStepper.doubleValue = s.pollInterval
+        intervalStepper.isEnabled = true
 
         let selectedSet = Set(s.statusBarMetrics)
         for (key, cb) in metricCheckboxes {
             cb.state = selectedSet.contains(key) ? .on : .off
         }
 
-        alertToggle.state = s.co2AlertEnabled ? .on : .off
-        thresholdField.stringValue = String(s.co2AlertThreshold)
-        thresholdField.isEnabled = s.co2AlertEnabled
+        alerts.load(s)
+        login.reload()
+        showPage(0)
         notifStatusLabel.stringValue = "通知状态：\(controller.notificationStatusText)"
         updateBarPreview()
     }
@@ -421,6 +522,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             }.joined(separator: " · ")
         }
         barPreviewLabel.stringValue = "状态栏预览：\(preview)"
+        barPreviewLabel.toolTip = barPreviewLabel.stringValue
     }
 
     // MARK: - LAN Auto-Discovery
@@ -436,9 +538,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
         let scanner = DeviceScanner()
         activeScanner = scanner
-        discoveredDevices = []
-        discoveredPicker.isHidden = true
-        discoveredPicker.removeAllItems()
+        clearScanResults()
+        validationLabel.stringValue = ""
 
         scanButton.title = "停止扫描"
         scanSpinner.startAnimation(nil)
@@ -460,46 +561,70 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 if wasCancelled { return }
 
                 self.discoveredDevices = devices
-                if devices.isEmpty {
+                guard !devices.isEmpty else {
                     self.scanStatusLabel.textColor = .systemOrange
-                    self.scanStatusLabel.stringValue = "未发现设备：请确认 Mac 与检测仪在同一热点/Wi-Fi，且未开启客户端隔离。"
-                } else if devices.count == 1, let first = devices.first {
-                    let current1 = AppSettings.cleanOptionalHost(self.hostField.stringValue)
-                    if self.dualToggle.state == .on && !current1.isEmpty && current1 != first.ip && AppSettings.cleanOptionalHost(self.secondaryHostField.stringValue).isEmpty {
-                        self.secondaryHostField.stringValue = first.ip
-                        self.scanStatusLabel.textColor = .systemGreen
-                        self.scanStatusLabel.stringValue = "已发现并填入传感器 2：\(first.summaryLabel)"
-                    } else {
-                        self.hostField.stringValue = first.ip
-                        self.scanStatusLabel.textColor = .systemGreen
-                        self.scanStatusLabel.stringValue = "已发现并填入传感器 1：\(first.summaryLabel)"
-                    }
-                } else {
-                    self.discoveredPicker.removeAllItems()
-                    for dev in devices {
-                        self.discoveredPicker.addItem(withTitle: dev.summaryLabel)
-                    }
-                    self.discoveredPicker.selectItem(at: 0)
-                    self.discoveredPicker.isHidden = false
-                    self.hostField.stringValue = devices[0].ip
-
-                    if self.dualToggle.state == .on {
-                        self.secondaryHostField.stringValue = devices[1].ip
-                        self.scanStatusLabel.textColor = .systemGreen
-                        self.scanStatusLabel.stringValue = "发现 \(devices.count) 台设备，已自动填入传感器 1 与传感器 2。"
-                    } else {
-                        self.scanStatusLabel.textColor = .systemGreen
-                        self.scanStatusLabel.stringValue = "发现 \(devices.count) 台设备，已填入首台；勾选上方“双传感器模式”可同时监测两台。"
-                    }
+                    self.scanStatusLabel.stringValue = "未发现设备，请检查检测仪和 Mac 是否在同一局域网且未开启客户端隔离。"
+                    return
                 }
+                self.presentScanResults()
             }
         )
     }
 
+    private var form: SettingsForm {
+        SettingsForm(
+            primary: hostField.stringValue,
+            secondary: secondaryHostField.stringValue,
+            dual: dualToggle.state == .on
+        )
+    }
+
+    private func clearScanResults() {
+        discoveredDevices.removeAll()
+        discoveredPicker.removeAllItems()
+        discoveredPicker.isHidden = true
+        scanStatusLabel.stringValue = ""
+        scanStatusLabel.isHidden = true
+    }
+
+    private func presentScanResults() {
+        guard !discoveredDevices.isEmpty else { return }
+        var fields = form
+        fields.fillEmptyHosts(from: discoveredDevices.map(\.ip))
+        if fields.primary != hostField.stringValue { hostField.stringValue = fields.primary }
+        if fields.secondary != secondaryHostField.stringValue { secondaryHostField.stringValue = fields.secondary }
+
+        discoveredPicker.removeAllItems()
+        discoveredPicker.addItem(withTitle: "选择设备地址填入指定传感器…")
+        for slot in SensorSlot.allCases where fields.dual || slot == .primary {
+            for device in discoveredDevices {
+                discoveredPicker.addItem(withTitle: "传感器 \(slot.rawValue + 1) · \(device.summaryLabel)")
+                discoveredPicker.lastItem?.tag = slot.rawValue
+                discoveredPicker.lastItem?.representedObject = device.ip
+            }
+        }
+        discoveredPicker.selectItem(at: 0)
+        discoveredPicker.isHidden = false
+        scanStatusLabel.textColor = .systemGreen
+        scanStatusLabel.stringValue = "发现 \(discoveredDevices.count) 台设备，请核对上方地址或从下方菜单中选择。"
+    }
+
     @objc private func handlePickedDeviceChanged() {
-        let idx = discoveredPicker.indexOfSelectedItem
-        guard idx >= 0, idx < discoveredDevices.count else { return }
-        hostField.stringValue = discoveredDevices[idx].ip
+        guard let item = discoveredPicker.selectedItem,
+              let ip = item.representedObject as? String,
+              let slot = SensorSlot(rawValue: item.tag) else { return }
+        defer { discoveredPicker.selectItem(at: 0) }
+        var fields = form
+        guard fields.select(ip, for: slot) else {
+            validationLabel.stringValue = "该设备已分配给另一台传感器，请先更换其地址。"
+            return
+        }
+        validationLabel.stringValue = ""
+        switch slot {
+        case .primary: hostField.stringValue = fields.primary
+        case .secondary: secondaryHostField.stringValue = fields.secondary
+        }
+        scanStatusLabel.stringValue = "已将 \(ip) 填入传感器 \(slot.rawValue + 1)，请核对后保存。"
     }
 
     private func stopScanIfRunning() {
@@ -512,7 +637,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - Other Actions
 
     @objc private func handleDualToggleChanged() {
+        validationLabel.stringValue = ""
         updateDualControlsEnabled()
+        presentScanResults()
         updateBarPreview()
     }
 
@@ -520,8 +647,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         updateBarPreview()
     }
 
+    func controlTextDidChange(_ notification: Notification) {
+        validationLabel.stringValue = ""
+        guard let field = notification.object as? NSTextField, field === intervalField else { return }
+        let seconds = SettingsForm.pollInterval(field.stringValue)
+        intervalStepper.isEnabled = seconds != nil
+        if let seconds { intervalStepper.doubleValue = seconds }
+    }
+
     @objc private func handleStepperChanged() {
-        intervalField.stringValue = String(Int(intervalStepper.doubleValue))
+        validationLabel.stringValue = ""
+        intervalField.stringValue = SettingsForm.intervalText(intervalStepper.doubleValue)
     }
 
     @objc private func handleMetricCheckboxChanged() {
@@ -532,48 +668,84 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         updateBarPreview()
     }
 
-    @objc private func handleAlertToggleChanged() {
-        thresholdField.isEnabled = (alertToggle.state == .on)
-    }
-
     @objc private func handleTestNotification() {
         notifStatusLabel.stringValue = "通知状态：正在测试投递…"
+        let requestID = UUID()
+        notificationRequestID = requestID
         controller.sendTestNotification { [weak self] msg in
+            guard self?.notificationRequestID == requestID else { return }
             self?.notifStatusLabel.stringValue = "通知状态：\(msg)"
         }
     }
 
     @objc private func handleCancel() {
-        stopScanIfRunning()
         window?.close()
     }
 
+    private func showError(_ message: String, in field: NSTextField) {
+        showPage(field.isDescendant(of: alerts) ? 1 : 0)
+        validationLabel.stringValue = message
+        validationLabel.toolTip = message
+        field.selectText(nil)
+    }
+
     @objc private func handleSave() {
-        stopScanIfRunning()
-        let cleanedHost = AppSettings.cleanHost(hostField.stringValue)
+        let fields = form
+        guard let cleanedHost = fields.primaryHost else {
+            showError("请填写传感器 1 的 IP 或主机名（仅支持 HTTP）。", in: hostField)
+            return
+        }
+        let cleanedSecondaryHost = fields.secondaryHost ?? ""
+        if fields.dual {
+            guard !cleanedSecondaryHost.isEmpty else {
+                showError("请填写传感器 2 的 IP 或主机名（仅支持 HTTP）。", in: secondaryHostField)
+                return
+            }
+            guard cleanedHost != cleanedSecondaryHost else {
+                showError("双传感器模式需要两个不同的设备地址。", in: secondaryHostField)
+                return
+            }
+        }
+        guard let interval = SettingsForm.pollInterval(intervalField.stringValue) else {
+            showError("轮询间隔应为 5–300 秒。", in: intervalField)
+            return
+        }
         let cleanedPrimaryLabel = AppSettings.cleanLabel(primaryLabelField.stringValue, fallback: AppSettings.defaultPrimaryLabel)
-        let cleanedSecondaryHost = AppSettings.cleanOptionalHost(secondaryHostField.stringValue)
         let cleanedSecondaryLabel = AppSettings.cleanLabel(secondaryLabelField.stringValue, fallback: AppSettings.defaultSecondaryLabel)
 
-        let parsedInterval = Double(intervalField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? AppSettings.defaultPollInterval
-        let clampedInterval = AppSettings.clampPollInterval(parsedInterval)
-
-        let parsedThreshold = Int(thresholdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? AppSettings.defaultCO2AlertThreshold
-        let clampedThreshold = AppSettings.clampCO2Threshold(parsedThreshold)
-
-        let newSettings = AppSettings(
+        var newSettings = AppSettings(
             deviceHost: cleanedHost,
             primaryLabel: cleanedPrimaryLabel,
-            dualSensorEnabled: dualToggle.state == .on,
+            dualSensorEnabled: fields.dual,
             secondaryHost: cleanedSecondaryHost,
             secondaryLabel: cleanedSecondaryLabel,
             dualStatusBarMode: selectedDualModeFromUI(),
-            pollInterval: clampedInterval,
+            pollInterval: interval,
             statusBarMetrics: selectedMetricsFromUI(),
-            co2AlertEnabled: alertToggle.state == .on,
-            co2AlertThreshold: clampedThreshold
+            co2AlertEnabled: controller.settings.co2AlertEnabled,
+            co2AlertThreshold: controller.settings.co2AlertThreshold,
+            smartAlerts: controller.settings.smartAlerts
         )
-        controller.updateSettings(newSettings)
+        if let (message, field) = alerts.validate(into: &newSettings) {
+            showError(message, in: field)
+            return
+        }
+        let needsApproval: Bool
+        do {
+            needsApproval = try login.applyIfNeeded()
+        } catch {
+            showPage(0)
+            validationLabel.stringValue = "登录项操作失败，请检查系统设置。"
+            validationLabel.toolTip = error.localizedDescription
+            return
+        }
+        if newSettings != controller.settings { controller.updateSettings(newSettings) }
+        if needsApproval {
+            showPage(0)
+            validationLabel.stringValue = "已保存，请在登录项设置中允许启动。"
+            validationLabel.toolTip = validationLabel.stringValue
+            return
+        }
         window?.close()
     }
 }

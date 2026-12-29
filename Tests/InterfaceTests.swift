@@ -45,6 +45,8 @@ func testInterface() {
         return
     }
     render(settingsView, "设置")
+    check(settingsWindow.window?.title == "AirMenuBar 设置", "设置窗口使用正式版名称")
+    check(labels(settingsView).contains("状态栏预览：CO₂ 642 · PM 12"), "菜单栏预览直接以指标开头")
     let controls = descendants(settingsView)
     var storageOpened = false
     settingsWindow.onOpenHistory = { storageOpened = true }
@@ -81,6 +83,7 @@ func testInterface() {
     view.appearance = NSAppearance(named: .darkAqua)
     render(view, "双机深色")
     let texts = labels(view)
+    check(texts.contains("传感器 1"), "在线面板直接显示设备名")
     check(texts.contains("0") && texts.contains("1") && texts.contains("-6.2"), "零值、1 和负温度在卡片上可见")
     check(texts.contains("v1.0.3") && !texts.contains { $0.contains("BRY88") }, "不重复版本前缀或虚构型号")
     check(texts.contains { $0.contains("0.046 mg/m³") }, "展示有效的甲醛模块")
@@ -106,6 +109,7 @@ func testInterface() {
     drainMonitorCallbacks()
     render(view, "离线")
     let offline = labels(view)
+    check(offline.contains("传感器 1 · 离线"), "离线面板直接显示设备名和连接状态")
     check(!offline.contains { $0.contains("CO₂ 788") || $0.contains("0.046 mg/m³") },
           "离线对比行和甲醛横条不应继续展示旧值")
     check(offline.contains { $0.contains("上次成功采样") }, "对缓存值明确标注")

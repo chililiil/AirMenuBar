@@ -2,6 +2,9 @@ import Foundation
 
 @MainActor
 func testHistory() {
+    let liveURL = HistoryArchive.local().fileURL
+    check(liveURL.deletingLastPathComponent().lastPathComponent == "local.airmenubar.app" &&
+          liveURL.lastPathComponent == "history-v1.bin", "正式应用历史只使用正式版目录")
     let domain = "AirMenuBar.history-tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: domain)!
     let manager = FileManager.default

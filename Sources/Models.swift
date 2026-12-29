@@ -2,9 +2,9 @@ import Darwin
 import Foundation
 
 enum AppIdentity {
+    static let bundleIdentifier = "local.airmenubar.app"
     static let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-        ?? "AirMenuBar Beta"
-    static let menuPrefix = "β "
+        ?? "AirMenuBar"
 }
 
 enum MetricKey: String, CaseIterable, Codable {

@@ -850,7 +850,7 @@ final class PopoverViewController: NSViewController {
 
         case .connected(let snap):
             let name = settings.isDualActive ? settings.label(for: activeSlot) : (snap.deviceName ?? "空气检测仪")
-            titleLabel.stringValue = AppIdentity.menuPrefix + [name, snap.hardwareModel].compactMap { $0 }.joined(separator: " · ")
+            titleLabel.stringValue = [name, snap.hardwareModel].compactMap { $0 }.joined(separator: " · ")
             var subParts: [String] = []
             let conditions = MetricKey.allCases.map {
                 snap.freshness(for: $0, at: now, pollInterval: settings.pollInterval)
@@ -906,7 +906,7 @@ final class PopoverViewController: NSViewController {
 
         case .offline(let reason, let lastSnap, let ts):
             statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
-            titleLabel.stringValue = "\(AppIdentity.menuPrefix)\(slotPrefix)离线"
+            titleLabel.stringValue = "\(slotPrefix)离线"
             subtitleLabel.stringValue = reason
             alertBannerLabel.stringValue = lastSnap == nil ? "连接中断，将自动重试。" : "灰色读数为上次成功采样，当前设备离线。"
             alertBannerLabel.isHidden = false

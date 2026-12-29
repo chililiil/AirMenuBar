@@ -95,19 +95,21 @@ func testStatus() {
     func title(_ p: AirMonitorState, _ s: AirMonitorState) -> String {
         StatusBarDisplay.title(settings: settings, primary: p, secondary: s).string
     }
-    check(title(.loading, .loading) == "β 设置…", "未配置的 Beta 提示设置")
+    check(AppIdentity.displayName == "AirMenuBar" && AppIdentity.bundleIdentifier == "local.airmenubar.app",
+          "正式版沿用原应用名称和标识")
+    check(title(.loading, .loading) == "设置…", "未配置的应用提示设置")
     settings.deviceHost = a.deviceHost
-    check(title(.connected(a), .loading) == "β CO₂ 642 · PM 0", "显示有效零值与测试版标记")
+    check(title(.connected(a), .loading) == "CO₂ 642 · PM 0", "显示有效零值并直接以指标开头")
     settings.secondaryHost = b.deviceHost
     settings.dualSensorEnabled = true
     settings.dualStatusBarMode = .both
-    check(title(.connected(a), .connected(b)) == "β CO₂ 642/815 · PM 0/1", "双机分别显示")
-    check(title(.connected(a), offline) == "β CO₂ 642/-- · PM 0/--", "离线状态不要重复上一次读数")
+    check(title(.connected(a), .connected(b)) == "CO₂ 642/815 · PM 0/1", "双机分别显示")
+    check(title(.connected(a), offline) == "CO₂ 642/-- · PM 0/--", "离线状态不要重复上一次读数")
     settings.dualStatusBarMode = .average
-    check(title(.connected(a), .connected(b)) == "β 均 CO₂ 729 · PM 1", "双机均值舍入")
-    check(title(.connected(a), offline) == "β 均 --", "单机缺失时不能伪装为双机均值")
+    check(title(.connected(a), .connected(b)) == "均 CO₂ 729 · PM 1", "双机均值舍入")
+    check(title(.connected(a), offline) == "均 --", "单机缺失时不能伪装为双机均值")
     let partial = sampleSnapshot(#"{"pm25":12,"co2":{"unit":"ppb","value":880}}"#)
-    check(title(.connected(a), .connected(partial)) == "β 均 PM 6", "逐指标计算，排除单位不同的读数")
+    check(title(.connected(a), .connected(partial)) == "均 PM 6", "逐指标计算，排除单位不同的读数")
     settings.dualStatusBarMode = .primaryOnly
-    check(title(offline, .connected(b)) == "β Air: --", "仅主机时不能用副机填充")
+    check(title(offline, .connected(b)) == "Air: --", "仅主机时不能用副机填充")
 }

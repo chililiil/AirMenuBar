@@ -95,7 +95,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let validationLabel = NSTextField(labelWithString: "")
     private var notificationRequestID = UUID()
 
-    init(controller: MonitorController, loginService: any LoginItemManaging = BetaLoginItem()) {
+    init(controller: MonitorController, loginService: any LoginItemManaging = AppLoginItem()) {
         self.controller = controller
         login = LoginItemView(service: loginService)
         let window = NSWindow(
@@ -521,7 +521,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
                 return key.formatForStatusBar(v1)
             }.joined(separator: " · ")
         }
-        barPreviewLabel.stringValue = "状态栏预览：\(AppIdentity.menuPrefix)\(preview)"
+        barPreviewLabel.stringValue = "状态栏预览：\(preview)"
         barPreviewLabel.toolTip = barPreviewLabel.stringValue
     }
 

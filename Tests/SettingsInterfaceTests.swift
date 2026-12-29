@@ -49,7 +49,7 @@ func testSettingsInterface() {
     let monitor = MonitorController(primaryClient: client, secondaryClient: MonitorClientStub(),
                                     defaults: defaults, notifications: nil, workspace: NotificationCenter())
     let login = LoginStub()
-    check(BetaLoginItem().state == .unavailable, "命令行回归程序不能写入真实登录项")
+    check(AppLoginItem().state == .unavailable, "命令行回归程序不能写入真实登录项")
     let prefs = SettingsWindowController(controller: monitor, loginService: login)
     guard let view = prefs.window?.contentView else { check(false, "无法显示设置"); return }
     view.appearance = NSAppearance(named: .aqua)
@@ -61,7 +61,7 @@ func testSettingsInterface() {
     }
     guard let pages = uiComponents(view, NSSegmentedControl.self).first,
           let save = buttons.first(where: { $0.title == "保存" }),
-          let toggle = buttons.first(where: { $0.title.contains("登录时启动") }),
+          let toggle = buttons.first(where: { $0.title == "登录时启动 AirMenuBar" }),
           let carbon = buttons.first(where: { $0.identifier?.rawValue == "alert.co2" }),
           let pm = buttons.first(where: { $0.identifier?.rawValue == "alert.pm25" }),
           let carbonValue = fields.first(where: { $0.identifier?.rawValue == "CO₂ 阈值" }),
@@ -109,7 +109,7 @@ func testSettingsInterface() {
     check(AppSettings.load(from: defaults) == monitor.settings, "重启后保留新旧提醒配置")
     let cancelWindow = SettingsWindowController(controller: monitor, loginService: login)
     let next = uiComponents(cancelWindow.window!.contentView!, NSButton.self)
-    next.first(where: { $0.title.contains("登录时启动") })?.performClick(nil)
+    next.first(where: { $0.title == "登录时启动 AirMenuBar" })?.performClick(nil)
     next.first(where: { $0.title == "取消" })?.performClick(nil)
     check(login.requests.count == 3, "取消设置不改变系统登录项")
     let panel = PopoverViewController(controller: monitor)

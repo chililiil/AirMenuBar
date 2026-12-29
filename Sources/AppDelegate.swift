@@ -322,7 +322,7 @@ enum StatusBarDisplay {
         settings: AppSettings, primary: AirMonitorState, secondary: AirMonitorState,
         attributes: [NSAttributedString.Key: Any] = [:], at now: Date = Date()
     ) -> NSAttributedString {
-        let result = NSMutableAttributedString(string: AppIdentity.menuPrefix, attributes: attributes)
+        let result = NSMutableAttributedString(string: "")
         func append(_ text: String, co2: Double? = nil) {
             var attrs = attributes
             if let value = co2, value >= 1000 {

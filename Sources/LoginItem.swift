@@ -22,16 +22,16 @@ protocol LoginItemManaging {
     func openSettings()
 }
 
-/// 仅由正在运行的 Beta 管理自身登录项，不写 LaunchAgent 或复制辅助应用。
+/// 仅由正在运行的 AirMenuBar 管理自身登录项，不写 LaunchAgent 或复制辅助应用。
 @MainActor
-struct BetaLoginItem: LoginItemManaging {
-    private var isBeta: Bool {
-        Bundle.main.bundleIdentifier == "local.airmenubar.app.beta" &&
+struct AppLoginItem: LoginItemManaging {
+    private var isMainApp: Bool {
+        Bundle.main.bundleIdentifier == AppIdentity.bundleIdentifier &&
             Bundle.main.bundleURL.pathExtension == "app"
     }
 
     var state: LoginItemState {
-        guard isBeta else { return .unavailable }
+        guard isMainApp else { return .unavailable }
         switch SMAppService.mainApp.status {
         case .notRegistered: return .off
         case .enabled: return .enabled
@@ -50,14 +50,14 @@ struct BetaLoginItem: LoginItemManaging {
     }
 
     func openSettings() {
-        if isBeta { SMAppService.openSystemSettingsLoginItems() }
+        if isMainApp { SMAppService.openSystemSettingsLoginItems() }
     }
 }
 
 @MainActor
 final class LoginItemView: NSStackView {
     private let service: any LoginItemManaging
-    private let toggle = NSButton(checkboxWithTitle: "登录时启动 AirMenuBar Beta", target: nil, action: nil)
+    private let toggle = NSButton(checkboxWithTitle: "登录时启动 \(AppIdentity.displayName)", target: nil, action: nil)
     private let message = NSTextField(labelWithString: "")
     private let system = NSButton(title: "登录项设置…", target: nil, action: nil)
     private var original: LoginItemState = .unavailable

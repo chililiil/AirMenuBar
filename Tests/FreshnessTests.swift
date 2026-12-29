@@ -46,9 +46,9 @@ func testFreshness() {
         StatusBarDisplay.title(settings: settings, primary: .connected(snapshot), secondary: .loading,
                                at: now.addingTimeInterval(delta)).string
     }
-    check(status(snap) == "β 预热中" && status(legacy, delta: 60) == "β 已过期", "菜单栏只显示当前有效读数")
+    check(status(snap) == "预热中" && status(legacy, delta: 60) == "已过期", "菜单栏只显示当前有效读数")
     settings.statusBarMetrics = [.co2, .pm25]
-    check(status(snap) == "β PM 0", "一项预热不影响另一项有效值")
+    check(status(snap) == "PM 0", "一项预热不影响另一项有效值")
     settings.dualSensorEnabled = true
     settings.secondaryHost = "two.invalid"
     settings.dualStatusBarMode = .average

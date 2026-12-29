@@ -230,7 +230,7 @@ final class HistoryArchive {
     }
 
     static func local() -> HistoryArchive {
-        let parent = URL.applicationSupportDirectory.appending(path: "local.airmenubar.app.beta", directoryHint: .isDirectory)
+        let parent = URL.applicationSupportDirectory.appending(path: AppIdentity.bundleIdentifier, directoryHint: .isDirectory)
         return HistoryArchive(fileURL: parent.appending(path: "history-v1.bin"), defaults: .standard)
     }
 
